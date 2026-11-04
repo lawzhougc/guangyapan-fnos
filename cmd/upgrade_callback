@@ -1,4 +1,43 @@
 #!/bin/bash
-chown -R guangyapan:guangyapan /var/apps/guangyapan /vol1/@appcenter/guangyapan /vol1/@appdata/guangyapan 2>/dev/null || true
-chmod -R 755 /var/apps/guangyapan/cmd /var/apps/guangyapan/ui 2>/dev/null || true
+### upgrade_callback: 飞牛升级解包完成后触发
+
+# 动态解析 TARGET_DIR
+if [ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ]; then
+    TARGET_DIR="$TRIM_APPDEST"
+elif [ -d "/var/apps/guangyapan/target" ]; then
+    TARGET_DIR="/var/apps/guangyapan/target"
+else
+    TARGET_DIR=$(ls -d /vol*/@appcenter/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$TARGET_DIR" ] && TARGET_DIR="/vol1/@appcenter/guangyapan"
+fi
+
+# 动态解析 DATA_DIR
+if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
+    DATA_DIR="$TRIM_PKGVAR"
+elif [ -d "/var/apps/guangyapan/var" ]; then
+    DATA_DIR="/var/apps/guangyapan/var"
+else
+    DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
+fi
+
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+
+# 若 DATA_DIR/config.json 缺失但存在备份，立刻恢复
+if [ ! -s "${DATA_DIR}/config.json" ] && [ -s "${DATA_DIR}/config.json.bak" ]; then
+    cp -f "${DATA_DIR}/config.json.bak" "${DATA_DIR}/config.json" 2>/dev/null || true
+fi
+
+# 确保配置与运行时权限
+chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+chmod 777 "$DATA_DIR" 2>/dev/null || true
+chmod -R 755 /var/apps/guangyapan/cmd "${TARGET_DIR}/ui" 2>/dev/null || true
+chown -R guangyapan:guangyapan /var/apps/guangyapan "$TARGET_DIR" "$DATA_DIR" 2>/dev/null || true
+
+# 自动确保 oss2 依赖就绪
+if ! python3 -c "import oss2" 2>/dev/null; then
+    nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+fi
+
 exit 0

@@ -1,7 +1,72 @@
 #!/bin/bash
+### upgrade_init: 飞牛升级解包前置触发
+### 核心目的：在解包覆盖前，100% 确保用户的历史配置（下载路径、STRM设置、登录Token等）已备份并持久化于 @appdata
+
+# 动态解析 TARGET_DIR (旧版本代码目录)
+if [ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ]; then
+    TARGET_DIR="$TRIM_APPDEST"
+elif [ -d "/var/apps/guangyapan/target" ]; then
+    TARGET_DIR="/var/apps/guangyapan/target"
+else
+    TARGET_DIR=$(ls -d /vol*/@appcenter/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$TARGET_DIR" ] && TARGET_DIR="/vol1/@appcenter/guangyapan"
+fi
+
+# 动态解析 DATA_DIR (跨版本持久化数据目录)
+if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
+    DATA_DIR="$TRIM_PKGVAR"
+elif [ -d "/var/apps/guangyapan/var" ]; then
+    DATA_DIR="/var/apps/guangyapan/var"
+else
+    DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
+fi
+
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+chmod 777 "$DATA_DIR" 2>/dev/null || true
+
+# 检查配置文件是否包含用户有效配置 (非空 token、非空 download_dir 或 strm_config)
+has_user_config() {
+    local f="$1"
+    if [ -f "$f" ] && [ -s "$f" ]; then
+        if grep -q -E '"access_token"[[:space:]]*:[[:space:]]*"[^"]+"|"download_dir"[[:space:]]*:[[:space:]]*"[^"]+"|"strm_config"' "$f" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# 1. 若 DATA_DIR/config.json 已有用户配置，立刻建立安全副本
+if has_user_config "${DATA_DIR}/config.json"; then
+    cp -f "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+    chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+fi
+
+# 2. 若旧版本配置存放在 TARGET_DIR/config.json，紧急抢救迁移至 DATA_DIR
+if has_user_config "${TARGET_DIR}/config.json"; then
+    if ! has_user_config "${DATA_DIR}/config.json"; then
+        cp -f "${TARGET_DIR}/config.json" "${DATA_DIR}/config.json" 2>/dev/null || true
+    fi
+    cp -f "${TARGET_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+    chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+fi
+
+# 3. 扫描更多可能的历史路径备份
+for cand in $(ls /vol*/@appcenter/guangyapan/config.json 2>/dev/null) $(ls /vol*/@appdata/guangyapan/config.json 2>/dev/null); do
+    if has_user_config "$cand" && ! has_user_config "${DATA_DIR}/config.json"; then
+        cp -f "$cand" "${DATA_DIR}/config.json" 2>/dev/null || true
+        cp -f "$cand" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+        chmod 666 "${DATA_DIR}/config.json" 2>/dev/null || true
+        break
+    fi
+done
+
+# 彻底终止旧版本残留进程
 pkill -9 -f "guangyapan.*main\.py" 2>/dev/null || true
-pkill -9 -f "/vol1/@appdata/guangyapan/main.py" 2>/dev/null || true
-pkill -9 -f "/vol1/@appcenter/guangyapan/main.py" 2>/dev/null || true
+pkill -9 -f "@appdata/guangyapan/main\.py" 2>/dev/null || true
+pkill -9 -f "@appcenter/guangyapan/main\.py" 2>/dev/null || true
 fuser -k 8998/tcp 2>/dev/null || true
 pkill -u guangyapan -f main.py 2>/dev/null || true
+
 exit 0

@@ -2,7 +2,7 @@ import sys
 import argparse
 import os
 import json
-from guangyapan.client import GuangyapanClient
+from guangyapan.client import GuangyapanClient, resolve_config_path
 from guangyapan.downloader import FileDownloader
 from guangyapan.web_server import run_server
 
@@ -54,10 +54,15 @@ def main():
     if not args.command or args.command == "server":
         port = getattr(args, "port", 8998)
         config = getattr(args, "config", "config.json")
+        if config == "config.json":
+            config = resolve_config_path(config)
         run_server(port=port, config_path=config)
         return
 
-    client = GuangyapanClient(getattr(args, "config", "config.json"))
+    config = getattr(args, "config", "config.json")
+    if config == "config.json":
+        config = resolve_config_path(config)
+    client = GuangyapanClient(config)
 
     if args.command == "list":
         res = client.list_files(parent_id=args.parent_id)

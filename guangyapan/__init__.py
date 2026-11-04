@@ -1,5 +1,5 @@
-from .client import GuangyapanClient
+from .client import GuangyapanClient, resolve_config_path, get_config_score
 from .hash_utils import calculate_gcid_cid, calculate_file_md5
 from .downloader import FileDownloader
 
-__all__ = ["GuangyapanClient", "calculate_gcid_cid", "calculate_file_md5", "FileDownloader"]
+__all__ = ["GuangyapanClient", "calculate_gcid_cid", "calculate_file_md5", "FileDownloader", "resolve_config_path", "get_config_score"]

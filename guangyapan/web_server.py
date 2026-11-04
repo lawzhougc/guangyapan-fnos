@@ -13,7 +13,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from .client import GuangyapanClient
 from .downloader import FileDownloader, fix_permissions, format_size, format_speed
 
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 GITHUB_REPO_URL = "https://github.com/lawzhougc/guangyapan-fnos"
 _VERSION_CACHE = {"last_check": 0, "data": None}
 
@@ -299,10 +299,11 @@ class GuangyapanApp:
         self.config_path = config_path
         self.client = GuangyapanClient(config_path)
         self.downloader = FileDownloader(use_aria2=True)
-        # Initialize structured logger
-        cfg_dir = os.path.dirname(os.path.abspath(config_path))
+        # Initialize structured logger in persistent config directory
+        cfg_dir = os.path.dirname(os.path.abspath(self.client.config_path))
         self.logger = AppLogger(log_dir=cfg_dir)
         self.logger.log("INFO", "system", f"🚀 光鸭网盘客户端核心引擎初始化 (版本: {APP_VERSION})")
+        self.logger.log("INFO", "system", f"⚙️ 配置文件持久化保护生效: {self.client.config_path}")
         # task_id -> task dict
         self.downloads = {}
         self.download_queue_lock = threading.Lock()
@@ -3694,6 +3695,10 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 4px; line-height: 1.5;">
                   将光鸭网盘海量视频以百字节 <code>.strm</code> 映射至飞牛影视 / Emby / Jellyfin / Infuse，零占用本地硬盘，302 动态直连光鸭 CDN 原画秒播。
                 </div>
+                <div style="font-size: 11.5px; color: #10b981; margin-top: 4px; display: flex; align-items: center; gap: 4px;">
+                  <span>🛡️</span>
+                  <span>STRM 映射路径与配置已受持久化保护，后续套件版本升级更新将自动完整保留，无需重新配置。</span>
+                </div>
               </div>
             </div>
             <div style="display: flex; gap: 10px; align-items: center;">
@@ -4022,6 +4027,13 @@ HTML_PAGE = """<!DOCTYPE html>
                 </label>
                 <button class="btn-primary btn-sm" onclick="saveDownloadDirSetting()">保存配置</button>
               </div>
+              <div style="margin-top: 10px; padding: 8px 10px; background: rgba(16, 185, 129, 0.08); border-radius: 6px; border: 1px solid rgba(16, 185, 129, 0.25); display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; flex-wrap: wrap; gap: 6px;">
+                <div style="display: flex; align-items: center; gap: 6px; color: #10b981; font-weight: 500;">
+                  <span>🛡️ 永久保留保护已开启</span>
+                  <span style="color: var(--text-muted); font-size: 11px;">(版本更新将自动保留下载与STRM配置)</span>
+                </div>
+                <div style="font-family: monospace; color: var(--text-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;" id="settingConfigPathNotice">--</div>
+              </div>
             </div>
 
             <!-- Setting 2: Account Status -->
@@ -4038,7 +4050,7 @@ HTML_PAGE = """<!DOCTYPE html>
             <div class="setting-card">
               <div class="setting-card-title">ℹ️ 应用介绍与更新检查</div>
               <div class="setting-card-desc">
-                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.4</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
+                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.5</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
               </div>
               <div style="background: var(--bg-input); padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); font-size: 12px; margin-bottom: 4px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px; flex-wrap: wrap;">
@@ -7111,6 +7123,13 @@ function escapeHtml(str) {
           const vEl = document.getElementById("aboutCurrentVersion");
           if (vEl) vEl.innerText = "v" + d.version;
         }
+        if (d.config_path) {
+          const pEl = document.getElementById("settingConfigPathNotice");
+          if (pEl) {
+            pEl.innerText = d.config_path;
+            pEl.title = "当前持久化配置路径: " + d.config_path;
+          }
+        }
       } catch (e) {
         console.error(e);
       }
@@ -9955,6 +9974,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 "max_concurrent_downloads": self.app.max_concurrent_downloads,
                 "file_page_size": self.app.file_page_size,
                 "use_aria2": self.app.downloader.use_aria2,
+                "config_path": getattr(self.app.client, "config_path", ""),
                 "version": APP_VERSION,
                 "github_url": GITHUB_REPO_URL
             })
@@ -10850,12 +10870,16 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-def run_server(port=8998, config_path="config.json"):
+def run_server(port=8998, config_path=None):
+    from .client import resolve_config_path
+    if not config_path or config_path == "config.json":
+        config_path = resolve_config_path(config_path)
     app = GuangyapanApp(config_path)
     RequestHandler.app = app
     server = ThreadingHTTPServer(("0.0.0.0", port), RequestHandler)
     print("=====================================================")
-    print(f"🦆 光鸭网盘 fnOS 客户端已启动!")
+    print(f"🦆 光鸭网盘 fnOS 原生客户端已启动!")
+    print(f"⚙️ 持久化配置路径: {app.client.config_path}")
     print(f"🌐 Web UI 访问地址: http://0.0.0.0:{port}")
     print(f"📁 默认下载保存路径: {app.download_dir}")
     print("=====================================================")

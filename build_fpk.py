@@ -7,13 +7,13 @@ import sys
 import argparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 
 def build_package(target_arch="x86_64"):
     is_arm = target_arch.lower() in ("arm", "arm64", "aarch64")
-    arch_tag = "arm64" if is_arm else "x86_64"
+    arch_tag = "arm" if is_arm else "x86_64"
     platform_val = "arm" if is_arm else "x86"
-    arch_val = "arm64 aarch64" if is_arm else "x86_64"
+    arch_val = "arm64 aarch64 arm" if is_arm else "x86_64"
 
     build_dir = os.path.join(BASE_DIR, f"build_fpk_tmp_{arch_tag}")
     output_fpk = os.path.join(BASE_DIR, f"guangyapan-{VERSION}-{arch_tag}.fpk")
@@ -66,7 +66,8 @@ def build_package(target_arch="x86_64"):
     if os.path.exists(os.path.join(BASE_DIR, "cli.py")):
         shutil.copy2(os.path.join(BASE_DIR, "cli.py"), os.path.join(app_payload_dir, "cli.py"))
 
-    # Write pristine, strictly unauthenticated config.json (guaranteeing zero leaked tokens)
+    # Write pristine, strictly unauthenticated config.example.json template
+    # DO NOT write config.json to app payload so extracting app.tgz NEVER overwrites user configurations
     clean_config = {
         "access_token": "",
         "refresh_token": "",
@@ -74,22 +75,40 @@ def build_package(target_arch="x86_64"):
         "expires_at": 0,
         "download_dir": "",
         "port": 8998,
-        "use_aria2": True
+        "use_aria2": True,
+        "max_concurrent_downloads": 3,
+        "file_page_size": 20,
+        "strm_config": {
+            "base_url": "",
+            "output_dir": "",
+            "cloud_parent_id": "",
+            "cloud_folder_path": "全部文件",
+            "download_subtitles": True,
+            "download_metadata": False,
+            "overwrite": True,
+            "clean_orphans": False,
+            "auto_sync_offline": True,
+            "schedule_interval_min": 0,
+            "use_proxy": False
+        }
     }
     import json
-    with open(os.path.join(app_payload_dir, "config.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(app_payload_dir, "config.example.json"), "w", encoding="utf-8") as f:
         json.dump(clean_config, f, indent=2, ensure_ascii=False)
+
+    if os.path.exists(os.path.join(app_payload_dir, "config.json")):
+        os.remove(os.path.join(app_payload_dir, "config.json"))
 
     # Create main.py in app_payload
     main_py_code = """#!/usr/bin/env python3
 import sys
 import os
 import signal
-import glob
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
+from guangyapan.client import resolve_config_path
 from guangyapan.web_server import run_server
 
 def handle_sig(sig, frame):
@@ -100,17 +119,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, handle_sig)
     port = int(os.environ.get("PORT", 8998))
     config_path = os.environ.get("CONFIG_PATH", "")
-    if not config_path or not os.path.exists(config_path):
-        candidate = os.path.join(BASE_DIR, "config.json")
-        if os.path.exists(candidate):
-            config_path = candidate
-        elif os.path.exists("/var/apps/guangyapan/var/config.json"):
-            config_path = "/var/apps/guangyapan/var/config.json"
-        elif os.path.exists("/var/apps/guangyapan/target/config.json"):
-            config_path = "/var/apps/guangyapan/target/config.json"
-        else:
-            candidates = glob.glob("/vol*/@appdata/guangyapan/config.json") + glob.glob("/usr/local/apps/@appdata/guangyapan/config.json")
-            config_path = candidates[0] if candidates else os.path.join(BASE_DIR, "config.json")
+    config_path = resolve_config_path(config_path)
     run_server(port=port, config_path=config_path)
 """
     with open(os.path.join(app_payload_dir, "main.py"), "w", encoding="utf-8", newline="\n") as f:
@@ -201,7 +210,7 @@ install_type="root"
 checkport="false"
 micro_app="true"
 disable_authorization_path="true"
-changelog="{VERSION}: [{arch_tag.upper()} 架构 · chaos 适配版] 1. 全面支持上传整个文件夹（包含完整递归子目录树），支持【NAS 磁盘文件夹直传】与【本机电脑文件夹流水线上传】双模；2. 目录智能递归建树、同名目录自动合并复用、同名同大小文件智能秒跳增量续传；3. 智能过滤系统特殊隐藏文件（@eaDir 缩略图、.DS_Store、Thumbs.db、.git 等），防止网盘文件被污染，同时完整保留有效空文件夹；4. 传输页面全新升级为双标签，新增【📤 网盘上传】统一管理单文件与文件夹上传生命周期、实时速率与进度监控；5. 顶部上传按钮改版为下拉菜单（上传文件 / 上传文件夹）。"
+changelog="{VERSION}: [{arch_tag.upper()} 架构 · chaos 适配版] 1. 彻底解决套件升级后配置丢失问题：下载配置目录、STRM 影视库映射设置、并发任务数与登录状态等全面持久化至 fnOS 原生应用数据目录（@appdata），跨版本升级、覆盖安装 100% 自动无缝继承保留，无需重复配置；2. 增加升级前置自动备份与历史配置智能热迁移机制（自动从旧版本目录恢复历史配置与 STRM 设定）；3. 设置页面与 STRM 页面新增持久化保护状态提示。"
 """
     with open(os.path.join(pkg_root, "manifest"), "w", encoding="utf-8", newline="\n") as f:
         f.write(manifest_content)
@@ -243,6 +252,7 @@ elif [ -d "/var/apps/guangyapan/var" ]; then
     DATA_DIR="/var/apps/guangyapan/var"
 else
     DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
     [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
 fi
 
@@ -275,6 +285,7 @@ start_process() {
     fi
 
     mkdir -p "$DATA_DIR"
+    chmod 777 "$DATA_DIR" 2>/dev/null || true
     
     local run_script="${TARGET_DIR}/main.py"
     if [ ! -f "$run_script" ]; then
@@ -285,6 +296,9 @@ start_process() {
     if ! python3 -c "import oss2" 2>/dev/null; then
         nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
     fi
+
+    export CONFIG_PATH="${DATA_DIR}/config.json"
+    export PORT="${APP_PORT}"
 
     cd "$DATA_DIR" || exit 1
     nohup /usr/bin/python3 "$run_script" >> "${LOG_FILE}" 2>&1 &
@@ -354,9 +368,44 @@ esac
     callbacks = {
         "install_init": "#!/bin/bash\nexit 0\n",
         "install_callback": """#!/bin/bash
+if ! id guangyapan >/dev/null 2>&1; then
+    groupadd guangyapan 2>/dev/null || true
+    useradd -g 901 -G guangyapan -s /usr/sbin/nologin -d /home/guangyapan -M guangyapan 2>/dev/null || true
+fi
+
 TARGET_DIR="/var/apps/guangyapan/target"
 [ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ] && TARGET_DIR="$TRIM_APPDEST"
+
+DATA_DIR="/var/apps/guangyapan/var"
+if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
+    DATA_DIR="$TRIM_PKGVAR"
+elif [ ! -d "$DATA_DIR" ]; then
+    DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
+fi
+
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+chmod 777 "$DATA_DIR" 2>/dev/null || true
+
+if [ ! -s "${DATA_DIR}/config.json" ]; then
+    found=""
+    for cand in "${DATA_DIR}/config.json.bak" "${TARGET_DIR}/config.json" $(ls /vol*/@appdata/guangyapan/config.json 2>/dev/null) $(ls /vol*/@appcenter/guangyapan/config.json 2>/dev/null); do
+        if [ -s "$cand" ]; then
+            cp -f "$cand" "${DATA_DIR}/config.json" 2>/dev/null || true
+            found="1"
+            break
+        fi
+    done
+    if [ -z "$found" ] && [ -f "${TARGET_DIR}/config.example.json" ]; then
+        cp -f "${TARGET_DIR}/config.example.json" "${DATA_DIR}/config.json" 2>/dev/null || true
+    fi
+fi
+
+chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
 chmod -R 755 /var/apps/guangyapan/cmd "${TARGET_DIR}/ui" 2>/dev/null || true
+chown -R guangyapan:guangyapan /var/apps/guangyapan "$TARGET_DIR" "$DATA_DIR" 2>/dev/null || true
+
 if ! python3 -c "import oss2" 2>/dev/null; then
     nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
 fi
@@ -367,20 +416,103 @@ pkill -9 -f "guangyapan.*main\\.py" 2>/dev/null || true
 pkill -9 -f "@appdata/guangyapan/main\\.py" 2>/dev/null || true
 pkill -9 -f "@appcenter/guangyapan/main\\.py" 2>/dev/null || true
 fuser -k 8998/tcp 2>/dev/null || true
+pkill -u guangyapan -f main.py 2>/dev/null || true
 exit 0
 """,
         "uninstall_callback": "#!/bin/bash\nexit 0\n",
         "upgrade_init": """#!/bin/bash
+if [ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ]; then
+    TARGET_DIR="$TRIM_APPDEST"
+elif [ -d "/var/apps/guangyapan/target" ]; then
+    TARGET_DIR="/var/apps/guangyapan/target"
+else
+    TARGET_DIR=$(ls -d /vol*/@appcenter/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$TARGET_DIR" ] && TARGET_DIR="/vol1/@appcenter/guangyapan"
+fi
+
+if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
+    DATA_DIR="$TRIM_PKGVAR"
+elif [ -d "/var/apps/guangyapan/var" ]; then
+    DATA_DIR="/var/apps/guangyapan/var"
+else
+    DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
+fi
+
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+chmod 777 "$DATA_DIR" 2>/dev/null || true
+
+has_user_config() {
+    local f="$1"
+    if [ -f "$f" ] && [ -s "$f" ]; then
+        if grep -q -E '"access_token"[[:space:]]*:[[:space:]]*"[^"]+"|"download_dir"[[:space:]]*:[[:space:]]*"[^"]+"|"strm_config"' "$f" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+if has_user_config "${DATA_DIR}/config.json"; then
+    cp -f "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+    chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+fi
+
+if has_user_config "${TARGET_DIR}/config.json"; then
+    if ! has_user_config "${DATA_DIR}/config.json"; then
+        cp -f "${TARGET_DIR}/config.json" "${DATA_DIR}/config.json" 2>/dev/null || true
+    fi
+    cp -f "${TARGET_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+    chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+fi
+
+for cand in $(ls /vol*/@appcenter/guangyapan/config.json 2>/dev/null) $(ls /vol*/@appdata/guangyapan/config.json 2>/dev/null); do
+    if has_user_config "$cand" && ! has_user_config "${DATA_DIR}/config.json"; then
+        cp -f "$cand" "${DATA_DIR}/config.json" 2>/dev/null || true
+        cp -f "$cand" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+        chmod 666 "${DATA_DIR}/config.json" 2>/dev/null || true
+        break
+    fi
+done
+
 pkill -9 -f "guangyapan.*main\\.py" 2>/dev/null || true
 pkill -9 -f "@appdata/guangyapan/main\\.py" 2>/dev/null || true
 pkill -9 -f "@appcenter/guangyapan/main\\.py" 2>/dev/null || true
 fuser -k 8998/tcp 2>/dev/null || true
+pkill -u guangyapan -f main.py 2>/dev/null || true
 exit 0
 """,
         "upgrade_callback": """#!/bin/bash
-TARGET_DIR="/var/apps/guangyapan/target"
-[ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ] && TARGET_DIR="$TRIM_APPDEST"
+if [ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ]; then
+    TARGET_DIR="$TRIM_APPDEST"
+elif [ -d "/var/apps/guangyapan/target" ]; then
+    TARGET_DIR="/var/apps/guangyapan/target"
+else
+    TARGET_DIR=$(ls -d /vol*/@appcenter/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$TARGET_DIR" ] && TARGET_DIR="/vol1/@appcenter/guangyapan"
+fi
+
+if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
+    DATA_DIR="$TRIM_PKGVAR"
+elif [ -d "/var/apps/guangyapan/var" ]; then
+    DATA_DIR="/var/apps/guangyapan/var"
+else
+    DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
+fi
+
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+
+if [ ! -s "${DATA_DIR}/config.json" ] && [ -s "${DATA_DIR}/config.json.bak" ]; then
+    cp -f "${DATA_DIR}/config.json.bak" "${DATA_DIR}/config.json" 2>/dev/null || true
+fi
+
+chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+chmod 777 "$DATA_DIR" 2>/dev/null || true
 chmod -R 755 /var/apps/guangyapan/cmd "${TARGET_DIR}/ui" 2>/dev/null || true
+chown -R guangyapan:guangyapan /var/apps/guangyapan "$TARGET_DIR" "$DATA_DIR" 2>/dev/null || true
+
 if ! python3 -c "import oss2" 2>/dev/null; then
     nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
 fi
@@ -445,22 +577,15 @@ exit 0
     md5_hash = hashlib.md5(open(output_fpk, "rb").read()).hexdigest()
     print(f"[{arch_tag.upper()}] FPK built successfully! Size: {size_bytes} bytes, MD5: {md5_hash}")
 
-    if is_arm:
-        # Also create copies with common arm aliases for maximum compatibility
-        for alias in ["aarch64", "arm"]:
-            alias_fpk = os.path.join(BASE_DIR, f"guangyapan-{VERSION}-{alias}.fpk")
-            shutil.copy2(output_fpk, alias_fpk)
-            print(f"Created alias package: {alias_fpk}")
-
     return output_fpk
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Guangyapan fnOS FPK Builder")
-    parser.add_argument("--arch", choices=["x86_64", "arm64", "all"], default="all", help="Target architecture (default: all)")
+    parser.add_argument("--arch", choices=["x86_64", "arm", "all"], default="all", help="Target architecture (default: all)")
     args = parser.parse_args()
 
     if args.arch == "all":
         build_package("x86_64")
-        build_package("arm64")
+        build_package("arm")
     else:
         build_package(args.arch)

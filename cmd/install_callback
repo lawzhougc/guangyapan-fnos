@@ -1,9 +1,57 @@
 #!/bin/bash
-# Ensure package user & group exist
+### install_callback: 飞牛首次安装后触发
+
+# 确保包运行用户与组存在
 if ! id guangyapan >/dev/null 2>&1; then
     groupadd guangyapan 2>/dev/null || true
     useradd -g 901 -G guangyapan -s /usr/sbin/nologin -d /home/guangyapan -M guangyapan 2>/dev/null || true
 fi
-chown -R guangyapan:guangyapan /var/apps/guangyapan /vol1/@appcenter/guangyapan /vol1/@appdata/guangyapan 2>/dev/null || true
-chmod -R 755 /var/apps/guangyapan/cmd /var/apps/guangyapan/ui 2>/dev/null || true
+
+# 动态解析 TARGET_DIR
+if [ -n "$TRIM_APPDEST" ] && [ -d "$TRIM_APPDEST" ]; then
+    TARGET_DIR="$TRIM_APPDEST"
+elif [ -d "/var/apps/guangyapan/target" ]; then
+    TARGET_DIR="/var/apps/guangyapan/target"
+else
+    TARGET_DIR=$(ls -d /vol*/@appcenter/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$TARGET_DIR" ] && TARGET_DIR="/vol1/@appcenter/guangyapan"
+fi
+
+# 动态解析 DATA_DIR
+if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
+    DATA_DIR="$TRIM_PKGVAR"
+elif [ -d "/var/apps/guangyapan/var" ]; then
+    DATA_DIR="/var/apps/guangyapan/var"
+else
+    DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
+fi
+
+mkdir -p "$DATA_DIR" 2>/dev/null || true
+chmod 777 "$DATA_DIR" 2>/dev/null || true
+
+# 若 DATA_DIR 中尚无 config.json，优先寻找历史旧版配置迁移，否则基于示例模板初始化
+if [ ! -s "${DATA_DIR}/config.json" ]; then
+    found=""
+    for cand in "${DATA_DIR}/config.json.bak" "${TARGET_DIR}/config.json" $(ls /vol*/@appdata/guangyapan/config.json 2>/dev/null) $(ls /vol*/@appcenter/guangyapan/config.json 2>/dev/null); do
+        if [ -s "$cand" ]; then
+            cp -f "$cand" "${DATA_DIR}/config.json" 2>/dev/null || true
+            found="1"
+            break
+        fi
+    done
+    if [ -z "$found" ] && [ -f "${TARGET_DIR}/config.example.json" ]; then
+        cp -f "${TARGET_DIR}/config.example.json" "${DATA_DIR}/config.json" 2>/dev/null || true
+    fi
+fi
+
+chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+chmod -R 755 /var/apps/guangyapan/cmd "${TARGET_DIR}/ui" 2>/dev/null || true
+chown -R guangyapan:guangyapan /var/apps/guangyapan "$TARGET_DIR" "$DATA_DIR" 2>/dev/null || true
+
+if ! python3 -c "import oss2" 2>/dev/null; then
+    nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+fi
+
 exit 0

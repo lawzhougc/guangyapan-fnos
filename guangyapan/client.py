@@ -1,10 +1,205 @@
 import json
 import time
 import os
+import glob
+import shutil
 import urllib.request
 import urllib.error
 from typing import Dict, Any, Optional, List, Tuple
 from .hash_utils import calculate_gcid_cid, calculate_file_md5
+
+def get_config_score(file_path: str) -> int:
+    """Helper to check the completeness and validity of a config file."""
+    if not file_path or not os.path.isfile(file_path):
+        return -1
+    try:
+        if os.path.getsize(file_path) < 10:
+            return -1
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return -1
+        score = 0
+        if data.get("access_token") and str(data.get("access_token")).strip():
+            score += 15
+        if data.get("refresh_token") and str(data.get("refresh_token")).strip():
+            score += 15
+        if data.get("sub") and str(data.get("sub")).strip():
+            score += 5
+        if data.get("download_dir") and str(data.get("download_dir")).strip():
+            score += 20
+        if data.get("strm_config") and isinstance(data.get("strm_config"), dict):
+            strm_cfg = data.get("strm_config", {})
+            if strm_cfg.get("output_dir") or strm_cfg.get("cloud_parent_id") or strm_cfg.get("cloud_folder_path"):
+                score += 25
+            else:
+                score += 10
+        if data.get("max_concurrent_downloads"):
+            score += 5
+        if data.get("file_page_size"):
+            score += 5
+        return score
+    except Exception:
+        return -1
+
+def resolve_config_path(preferred_path: str = None) -> str:
+    """
+    Intelligently resolves and protects the persistent config.json path for fnOS.
+    Guarantees user settings (download_dir, strm_config, tokens, concurrency, etc.)
+    are persistently preserved in @appdata and never overwritten during FPK version updates.
+    """
+    # 1. If an explicit custom absolute path is provided, respect it
+    if preferred_path and preferred_path != "config.json" and os.path.isabs(preferred_path):
+        target_path = preferred_path.replace("\\", "/")
+    elif os.environ.get("CONFIG_PATH") and os.environ.get("CONFIG_PATH").strip():
+        target_path = os.environ.get("CONFIG_PATH").strip().replace("\\", "/")
+    else:
+        # Determine the primary persistent data directory in fnOS
+        candidate_data_dirs = []
+        if os.environ.get("TRIM_PKGVAR"):
+            candidate_data_dirs.append(os.environ.get("TRIM_PKGVAR"))
+        candidate_data_dirs.append("/var/apps/guangyapan/var")
+        candidate_data_dirs.extend(glob.glob("/vol*/@appdata/guangyapan"))
+        candidate_data_dirs.append("/usr/local/apps/@appdata/guangyapan")
+
+        chosen_dir = None
+        for d in candidate_data_dirs:
+            if d and (os.path.isdir(d) or os.path.islink(d)):
+                chosen_dir = d
+                break
+
+        if not chosen_dir:
+            # Check if any parent /vol*/ exists to create @appdata/guangyapan
+            vol_roots = glob.glob("/vol*")
+            if vol_roots:
+                chosen_dir = os.path.join(vol_roots[0], "@appdata", "guangyapan").replace("\\", "/")
+            elif os.path.isdir("/var/apps/guangyapan"):
+                chosen_dir = "/var/apps/guangyapan/var"
+            else:
+                base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                chosen_dir = base_dir
+
+        target_path = os.path.join(chosen_dir, "config.json").replace("\\", "/")
+
+    # Ensure target directory exists with proper permissions
+    target_dir = os.path.dirname(os.path.abspath(target_path))
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        try:
+            os.chmod(target_dir, 0o777)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    target_score = get_config_score(target_path)
+
+    # If target already has valid user configuration, ensure backup and return
+    if target_score > 0:
+        try:
+            bak_path = target_path + ".bak"
+            shutil.copy2(target_path, bak_path)
+            try:
+                os.chmod(target_path, 0o666)
+                os.chmod(bak_path, 0o666)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return target_path
+
+    # If target_path has score <= 0 (missing or empty template),
+    # search for existing configuration in all known historical and candidate locations to auto-migrate!
+    candidate_files = []
+    # 1. Target's own backup
+    candidate_files.append(target_path + ".bak")
+
+    # 2. Historical locations where earlier versions may have stored configs
+    candidate_files.extend(glob.glob("/vol*/@appdata/guangyapan/config.json"))
+    candidate_files.extend(glob.glob("/vol*/@appdata/guangyapan/config.json.bak"))
+    candidate_files.extend(glob.glob("/vol*/@appcenter/guangyapan/config.json"))
+    candidate_files.extend(glob.glob("/vol*/@appcenter/guangyapan/config.json.bak"))
+    candidate_files.extend([
+        "/var/apps/guangyapan/var/config.json",
+        "/var/apps/guangyapan/var/config.json.bak",
+        "/usr/local/apps/@appdata/guangyapan/config.json",
+        "/usr/local/apps/@appdata/guangyapan/config.json.bak",
+        "/var/apps/guangyapan/target/config.json",
+        "/usr/local/apps/@appcenter/guangyapan/config.json",
+        os.path.join(os.getcwd(), "config.json").replace("\\", "/"),
+    ])
+
+    best_cand = None
+    best_score = 0
+    for cand in candidate_files:
+        if not cand or not os.path.isfile(cand):
+            continue
+        try:
+            if os.path.abspath(cand) == os.path.abspath(target_path):
+                continue
+        except Exception:
+            pass
+        score = get_config_score(cand)
+        if score > best_score:
+            best_score = score
+            best_cand = cand
+
+    if best_cand and best_score > 0:
+        try:
+            with open(best_cand, "r", encoding="utf-8") as f_in:
+                cand_data = json.load(f_in)
+
+            with open(target_path, "w", encoding="utf-8") as f_out:
+                json.dump(cand_data, f_out, indent=2, ensure_ascii=False)
+
+            with open(target_path + ".bak", "w", encoding="utf-8") as f_bak:
+                json.dump(cand_data, f_bak, indent=2, ensure_ascii=False)
+
+            try:
+                os.chmod(target_path, 0o666)
+                os.chmod(target_path + ".bak", 0o666)
+            except Exception:
+                pass
+
+            print(f"[Config] 🚀 成功自动迁移并保留用户历史配置: {best_cand} -> {target_path} (评分: {best_score})")
+            return target_path
+        except Exception as e:
+            print(f"[Config] 迁移历史配置异常: {e}")
+
+    # If target_path still does not exist, initialize with clean default template
+    if not os.path.exists(target_path):
+        clean_default = {
+            "access_token": "",
+            "refresh_token": "",
+            "sub": "",
+            "expires_at": 0,
+            "download_dir": "",
+            "port": 8998,
+            "use_aria2": True,
+            "max_concurrent_downloads": 3,
+            "file_page_size": 20,
+            "strm_config": {
+                "base_url": "",
+                "output_dir": "",
+                "cloud_parent_id": "",
+                "cloud_folder_path": "全部文件",
+                "download_subtitles": True,
+                "download_metadata": False,
+                "overwrite": True,
+                "clean_orphans": False,
+                "auto_sync_offline": True,
+                "schedule_interval_min": 0,
+                "use_proxy": False
+            }
+        }
+        try:
+            with open(target_path, "w", encoding="utf-8") as f:
+                json.dump(clean_default, f, indent=2, ensure_ascii=False)
+            os.chmod(target_path, 0o666)
+        except Exception:
+            pass
+
+    return target_path
 
 class GuangyapanClient:
     API_BASE = "https://api.guangyapan.com"
@@ -15,8 +210,11 @@ class GuangyapanClient:
     # Common headers
     USER_AGENT = "GuangShanYun/1.0.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Electron/38.0.0 Safari/537.36"
 
-    def __init__(self, config_path: str = "config.json"):
-        self.config_path = config_path
+    def __init__(self, config_path: str = None):
+        if not config_path or config_path == "config.json":
+            self.config_path = resolve_config_path(config_path)
+        else:
+            self.config_path = config_path
         self.config = self._load_config()
         self.access_token = self.config.get("access_token", "")
         self.refresh_token = self.config.get("refresh_token", "")
@@ -34,8 +232,22 @@ class GuangyapanClient:
 
     def _save_config(self):
         try:
+            parent_dir = os.path.dirname(os.path.abspath(self.config_path))
+            if parent_dir and not os.path.exists(parent_dir):
+                os.makedirs(parent_dir, exist_ok=True)
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=2, ensure_ascii=False)
+            try:
+                os.chmod(self.config_path, 0o666)
+            except Exception:
+                pass
+            bak_path = self.config_path + ".bak"
+            try:
+                with open(bak_path, "w", encoding="utf-8") as f_bak:
+                    json.dump(self.config, f_bak, indent=2, ensure_ascii=False)
+                os.chmod(bak_path, 0o666)
+            except Exception:
+                pass
         except Exception as e:
             print("Failed to save config:", e)
 

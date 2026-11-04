@@ -12,13 +12,14 @@ else
     [ -z "$TARGET_DIR" ] && TARGET_DIR="/vol1/@appcenter/guangyapan"
 fi
 
-# Dynamically resolve DATA_DIR (app runtime data/logs/pid)
+# Dynamically resolve DATA_DIR (app runtime data/logs/pid/config)
 if [ -n "$TRIM_PKGVAR" ] && [ -d "$TRIM_PKGVAR" ]; then
     DATA_DIR="$TRIM_PKGVAR"
 elif [ -d "/var/apps/guangyapan/var" ]; then
     DATA_DIR="/var/apps/guangyapan/var"
 else
     DATA_DIR=$(ls -d /vol*/@appdata/guangyapan 2>/dev/null | head -n 1)
+    [ -z "$DATA_DIR" ] && DATA_DIR=$(ls -d /usr/local/apps/@appdata/guangyapan 2>/dev/null | head -n 1)
     [ -z "$DATA_DIR" ] && DATA_DIR="/vol1/@appdata/guangyapan"
 fi
 
@@ -51,12 +52,21 @@ start_process() {
     fi
 
     mkdir -p "$DATA_DIR"
+    chmod 777 "$DATA_DIR" 2>/dev/null || true
     
     # Prefer launching from TARGET_DIR or DATA_DIR
     local run_script="${TARGET_DIR}/main.py"
     if [ ! -f "$run_script" ]; then
         run_script="${DATA_DIR}/main.py"
     fi
+
+    # 自动异步确保 oss2 依赖就绪 (非阻塞，不拖慢服务启动)
+    if ! python3 -c "import oss2" 2>/dev/null; then
+        nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+    fi
+
+    export CONFIG_PATH="${DATA_DIR}/config.json"
+    export PORT="${APP_PORT}"
 
     cd "$DATA_DIR" || exit 1
     nohup /usr/bin/python3 "$run_script" >> "${LOG_FILE}" 2>&1 &
