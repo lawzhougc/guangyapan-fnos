@@ -6,8 +6,14 @@ import hashlib
 import sys
 import argparse
 
+if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 
 def build_package(target_arch="x86_64"):
     is_arm = target_arch.lower() in ("arm", "arm64", "aarch64")
@@ -579,7 +585,37 @@ exit 0
 
     return output_fpk
 
+def verify_frontend_javascript():
+    """Extract embedded JavaScript from web_server.py and verify syntax to prevent UI freeze."""
+    from guangyapan.web_server import HTML_PAGE
+    import re
+    import subprocess
+    import tempfile
+
+    scripts = re.findall(r'<script\b[^>]*>(.*?)</script>', HTML_PAGE, re.DOTALL)
+    for i, s in enumerate(scripts):
+        if not s.strip():
+            continue
+        tmp_name = None
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                tf.write(s)
+                tmp_name = tf.name
+            res = subprocess.run(["node", "--check", tmp_name], capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"\n❌ FATAL: 前端 JavaScript 语法校验失败 (Script #{i}):")
+                print(res.stderr)
+                raise RuntimeError("前端 JavaScript 存在语法解析错误，打包/部署已中止以杜绝界面假死！")
+        except FileNotFoundError:
+            raise RuntimeError("❌ [安全门禁] 必须在系统中安装 Node.js 用于严格校验前端 JavaScript 语法，杜绝页面假死！")
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try: os.remove(tmp_name)
+                except Exception: pass
+    print("🛡️ [安全门禁] 前端 JavaScript 语法解析 100% 验证通过！")
+
 if __name__ == "__main__":
+    verify_frontend_javascript()
     parser = argparse.ArgumentParser(description="Guangyapan fnOS FPK Builder")
     parser.add_argument("--arch", choices=["x86_64", "arm", "all"], default="all", help="Target architecture (default: all)")
     args = parser.parse_args()

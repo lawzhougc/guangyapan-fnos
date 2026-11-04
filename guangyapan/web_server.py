@@ -13,7 +13,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from .client import GuangyapanClient
 from .downloader import FileDownloader, fix_permissions, format_size, format_speed
 
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 GITHUB_REPO_URL = "https://github.com/lawzhougc/guangyapan-fnos"
 _VERSION_CACHE = {"last_check": 0, "data": None}
 
@@ -4050,7 +4050,7 @@ HTML_PAGE = """<!DOCTYPE html>
             <div class="setting-card">
               <div class="setting-card-title">ℹ️ 应用介绍与更新检查</div>
               <div class="setting-card-desc">
-                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.5</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
+                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.6</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
               </div>
               <div style="background: var(--bg-input); padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); font-size: 12px; margin-bottom: 4px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px; flex-wrap: wrap;">
@@ -4264,10 +4264,16 @@ HTML_PAGE = """<!DOCTYPE html>
           <!-- populated by js -->
         </div>
 
-        <!-- Quick Shortcuts -->
-        <div style="display: flex; gap: 8px; overflow-x: auto; white-space: nowrap; flex-shrink: 0; padding-bottom: 2px;">
-          <button type="button" class="btn-secondary btn-sm" onclick="loadNasFilePickerList('')" style="display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; height: 30px; font-size: 12px; padding: 0 12px; border-radius: 6px;">🏠 全部共享文件夹与存储卷</button>
-          <button type="button" class="btn-secondary btn-sm" onclick="loadNasFilePickerList(defaultDownloadDir)" style="display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; height: 30px; font-size: 12px; padding: 0 12px; border-radius: 6px;">📦 默认下载目录</button>
+        <!-- Quick Shortcuts & Multi-select Toolbar -->
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-shrink: 0; padding-bottom: 2px; overflow-x: auto; white-space: nowrap;">
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <button type="button" class="btn-secondary btn-sm" onclick="loadNasFilePickerList('')" style="display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; height: 30px; font-size: 12px; padding: 0 12px; border-radius: 6px;">🏠 全部共享文件夹与存储卷</button>
+            <button type="button" class="btn-secondary btn-sm" onclick="loadNasFilePickerList(defaultDownloadDir)" style="display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; height: 30px; font-size: 12px; padding: 0 12px; border-radius: 6px;">📦 默认下载目录</button>
+          </div>
+          <div style="display: flex; gap: 6px; align-items: center;">
+            <button type="button" class="btn-secondary btn-sm" id="nasFilePickerSelectAllBtn" onclick="toggleNasFilePickerSelectAll()" style="display: inline-flex; align-items: center; gap: 4px; height: 30px; font-size: 12px; padding: 0 10px; border-radius: 6px;" title="选择或取消选择当前目录下的全部文件">☑️ 全选本目录</button>
+            <button type="button" class="btn-secondary btn-sm" id="nasFilePickerClearBtn" onclick="clearNasFilePickerSelection()" style="display: inline-flex; align-items: center; gap: 4px; height: 30px; font-size: 12px; padding: 0 8px; border-radius: 6px;" title="清空全部已选文件">清空</button>
+          </div>
         </div>
 
         <!-- Browser List (folders & files) -->
@@ -4606,20 +4612,18 @@ HTML_PAGE = """<!DOCTYPE html>
 
         <!-- Tab 1: NAS Storage File -->
         <div id="uploadSectionNas" style="display: flex; flex-direction: column; gap: 8px;">
-          <!-- Selected NAS file card -->
-          <div id="uploadNasSelectedCard" style="display: none; padding: 10px 12px; background: var(--bg-card); border: 1px solid var(--primary); border-radius: 10px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
-              <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
-                <span id="uploadNasFileIcon" style="font-size: 24px; flex-shrink: 0;">📄</span>
-                <div style="min-width: 0; flex: 1;">
-                  <div id="uploadNasFileName" style="font-size: 13px; font-weight: 600; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">--</div>
-                  <div style="display: flex; gap: 12px; font-size: 11px; color: var(--text-muted); margin-top: 2px;">
-                    <span>大小: <strong id="uploadNasFileSize" style="color: var(--text-main);">--</strong></span>
-                    <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 250px;" id="uploadNasFilePath">/vol1/...</span>
-                  </div>
-                </div>
+          <!-- Selected NAS files list card -->
+          <div id="uploadNasSelectedCard" style="display: none; padding: 12px 14px; background: var(--bg-card); border: 1px solid var(--primary); border-radius: 10px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 10px;">
+              <div style="font-size: 12.5px; font-weight: 600; color: var(--primary);" id="uploadNasSelectedSummary">已选择 0 个 NAS 文件</div>
+              <div style="display: flex; gap: 6px; flex-shrink: 0;">
+                <button type="button" class="btn-secondary btn-sm" onclick="openNasFilePickerModal(handleNasFileChosen)" style="padding: 3px 8px; font-size: 11.5px;">重新选择 / 增选</button>
+                <button type="button" class="btn-secondary btn-sm" onclick="clearNasSelectedFiles()" style="padding: 3px 8px; font-size: 11.5px;">清空</button>
               </div>
-              <button type="button" class="btn-secondary btn-sm" onclick="openNasFilePickerModal(handleNasFileChosen)" style="flex-shrink: 0; padding: 4px 10px; font-size: 12px;">重新选择</button>
+            </div>
+            <!-- Scrollable list of selected items -->
+            <div id="uploadNasFileList" style="max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;">
+              <!-- populated by js -->
             </div>
           </div>
 
@@ -4627,23 +4631,39 @@ HTML_PAGE = """<!DOCTYPE html>
           <div id="uploadNasEmptyCard" onclick="openNasFilePickerModal(handleNasFileChosen)" style="padding: 16px 14px; border: 2px dashed var(--border); border-radius: 10px; background: var(--bg-input); cursor: pointer; text-align: center; transition: all 0.2s;">
             <div style="font-size: 26px; margin-bottom: 4px;">🖥️</div>
             <p style="font-size: 13px; font-weight: 600; color: var(--text-main); margin: 0 0 2px 0;">点击从 NAS 存储中浏览选择文件</p>
-            <span style="font-size: 11px; color: var(--text-muted);">直接利用 NAS 高速本地磁盘读取与网络直传，无需经过个人电脑中转</span>
+            <span style="font-size: 11px; color: var(--text-muted);">支持批量多选文件，直接利用 NAS 高速本地磁盘读取与网络直传，无需经过个人电脑中转</span>
           </div>
 
           <!-- Manual Path Input -->
           <div style="display: flex; gap: 6px; align-items: center; margin-top: 2px;">
-            <input type="text" id="uploadNasManualPath" placeholder="或直接输入/粘贴 NAS 绝对路径，如 /vol1/1000/movie.mkv" oninput="handleNasManualPathChange(this.value)" style="flex: 1; height: 32px; font-size: 12px; font-family: monospace; padding: 0 10px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px; color: var(--text-main);">
+            <input type="text" id="uploadNasManualPath" placeholder="或输入 NAS 绝对路径 (支持逗号分隔多个，如 /path/to/data/movie1.mkv, /path/to/data/movie2.mkv)" oninput="handleNasManualPathChange(this.value)" style="flex: 1; height: 32px; font-size: 12px; font-family: monospace; padding: 0 10px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px; color: var(--text-main);">
             <button type="button" class="btn-secondary btn-sm" onclick="openNasFilePickerModal(handleNasFileChosen)" style="height: 32px; padding: 0 10px; font-size: 12px; flex-shrink: 0;">📂 浏览 NAS</button>
           </div>
         </div>
 
         <!-- Tab 2: Browser Local File -->
         <div id="uploadSectionBrowser" style="display: none; flex-direction: column; gap: 8px;">
-          <div class="dropzone" onclick="document.getElementById('uploadFileInput').click()" style="padding: 18px 14px; border: 2px dashed var(--border); border-radius: 10px; background: var(--bg-input); cursor: pointer; text-align: center; transition: all 0.2s;">
+          <!-- Dropzone -->
+          <div class="dropzone" id="uploadBrowserDropzone" onclick="document.getElementById('uploadFileInput').click()" ondragover="handleUploadDragOver(event)" ondragleave="handleUploadDragLeave(event)" ondrop="handleUploadDrop(event)" style="padding: 18px 14px; border: 2px dashed var(--border); border-radius: 10px; background: var(--bg-input); cursor: pointer; text-align: center; transition: all 0.2s;">
             <div style="font-size: 26px; margin-bottom: 4px;">📤</div>
-            <p id="uploadFileNameText" style="font-size: 13px; font-weight: 500; color: var(--text-main); margin: 0;">点击选择或拖拽本机电脑文件到此处</p>
-            <span style="font-size: 11px; color: var(--text-muted); display: block; margin-top: 2px;">通过浏览器上传到 NAS 后再入库光鸭网盘</span>
-            <input type="file" id="uploadFileInput" style="display: none;" onchange="handleUploadSelect(this)">
+            <p id="uploadFileNameText" style="font-size: 13px; font-weight: 500; color: var(--text-main); margin: 0;">点击选择或拖拽多个本机电脑文件到此处</p>
+            <span style="font-size: 11px; color: var(--text-muted); display: block; margin-top: 2px;">支持按住 Ctrl/Shift 键多选文件批量上传</span>
+            <input type="file" id="uploadFileInput" multiple style="display: none;" onchange="handleUploadSelect(this)">
+          </div>
+
+          <!-- Selected browser files card -->
+          <div id="uploadBrowserSelectedCard" style="display: none; padding: 12px 14px; background: var(--bg-card); border: 1px solid var(--primary); border-radius: 10px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; gap: 10px;">
+              <div style="font-size: 12.5px; font-weight: 600; color: var(--primary);" id="uploadBrowserSelectedSummary">已选择 0 个文件</div>
+              <div style="display: flex; gap: 6px; flex-shrink: 0;">
+                <button type="button" class="btn-secondary btn-sm" onclick="document.getElementById('uploadFileInput').click()" style="padding: 3px 8px; font-size: 11.5px;">重新选择 / 增选</button>
+                <button type="button" class="btn-secondary btn-sm" onclick="clearBrowserSelectedFiles()" style="padding: 3px 8px; font-size: 11.5px;">清空</button>
+              </div>
+            </div>
+            <!-- Scrollable list of browser files -->
+            <div id="uploadBrowserFileList" style="max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 4px;">
+              <!-- populated by js -->
+            </div>
           </div>
 
           <!-- Staging folder notification card -->
@@ -4653,7 +4673,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <div style="font-size: 11.5px; color: var(--text-secondary); font-weight: 600;">NAS 中转暂存目录：</div>
               <div id="uploadNasStagingPathDisplay" style="font-size: 11.5px; font-family: monospace; color: var(--primary); word-break: break-all; margin: 2px 0;">--</div>
               <div style="font-size: 11px; color: var(--text-muted);">
-                说明：本机文件先通过局域网高速传输至 NAS 暂存，随后由 NAS 推送至光鸭云端。<b>云端入库完成后，NAS 上的临时暂存文件将自动彻底清理</b>，不残留占用硬盘空间。
+                说明：本机文件将高速传输至 NAS 暂存并推入后台上传任务，<b>云端入库完成后 NAS 暂存文件将自动彻底清理</b>。
               </div>
             </div>
           </div>
@@ -4877,6 +4897,82 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="toast"></div>
 
   <script>
+
+    // ================= GLOBAL ERROR CATCH-ALL & AUTO-RECOVERY =================
+    const reportedErrorsSet = new Set();
+    function showGlobalErrorBanner(msg, stack) {
+      try {
+        let banner = document.getElementById("globalErrorBanner");
+        if (!banner) {
+          banner = document.createElement("div");
+          banner.id = "globalErrorBanner";
+          banner.style.cssText = "position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 99999; width: 92%; max-width: 820px; background: rgba(220, 38, 38, 0.96); backdrop-filter: blur(8px); color: #fff; padding: 10px 16px; border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,0.35); font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 12px;";
+          document.body.appendChild(banner);
+        }
+        const cleanMsg = (msg || "未知脚本运行异常").toString();
+        const cleanStack = (stack || "").toString();
+        const copyContent = cleanMsg + String.fromCharCode(10) + cleanStack;
+        banner.innerHTML = `
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
+            <span style="font-size: 18px; flex-shrink: 0;">⚠️</span>
+            <div style="min-width: 0; flex: 1;">
+              <div style="font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">前端脚本遇到异常: ${escapeHtml(cleanMsg)}</div>
+              <div style="font-size: 11px; opacity: 0.88; margin-top: 2px;">已自动记录到系统日志。可尝试点击强制刷新或复制详情排查。</div>
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-shrink: 0; align-items: center;">
+            <button type="button" id="copyErrBtn" style="background: rgba(255,255,255,0.22); border: 1px solid rgba(255,255,255,0.4); color: #fff; padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;">📋 复制详情</button>
+            <button type="button" onclick="window.location.reload(true);" style="background: #fff; border: none; color: #dc2626; font-weight: 700; padding: 4px 12px; border-radius: 6px; font-size: 12px; cursor: pointer;">🔄 强制刷新</button>
+            <button type="button" onclick="this.closest('#globalErrorBanner').remove();" style="background: transparent; border: none; color: #fff; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px;" title="关闭">&times;</button>
+          </div>
+        `;
+        const copyBtn = banner.querySelector("#copyErrBtn");
+        if (copyBtn) {
+          copyBtn.onclick = () => {
+            navigator.clipboard.writeText(copyContent).then(() => {
+              showToast("已复制异常堆栈信息到剪贴板");
+            }).catch(() => {
+              prompt("请手动复制异常详情：", copyContent);
+            });
+          };
+        }
+        banner.style.display = "flex";
+      } catch (e) {
+        console.error("Failed to show error banner:", e);
+      }
+    }
+
+    function reportClientError(msg, stack) {
+      const errKey = String(msg || "").slice(0, 100);
+      if (reportedErrorsSet.has(errKey)) return;
+      reportedErrorsSet.add(errKey);
+      showGlobalErrorBanner(msg, stack);
+      try {
+        fetch("/api/logs/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            category: "system",
+            level: "ERROR",
+            message: msg || "未捕获前端异常",
+            details: stack || window.location.href
+          })
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
+    window.addEventListener("error", (event) => {
+      const msg = event.message || (event.error && event.error.message) || "Script Error";
+      const stack = (event.error && event.error.stack) || `${event.filename}:${event.lineno}:${event.colno}`;
+      reportClientError(msg, stack);
+    });
+
+    window.addEventListener("unhandledrejection", (event) => {
+      const reason = event.reason;
+      const msg = (reason && reason.message) || String(reason || "Unhandled Promise Rejection");
+      const stack = (reason && reason.stack) || "";
+      reportClientError(msg, stack);
+    });
 
     // ================= Category Filtering & Navigation =================
     let currentRawFiles = [];
@@ -8207,14 +8303,16 @@ function escapeHtml(str) {
 
     // ================= UPLOAD (NAS DISK & BROWSER FILE) =================
     let activeUploadTab = "nas";
-    let selectedNasFile = null;
+    let selectedNasFiles = []; // [{ path, name, size }]
+    let selectedUploadFiles = []; // [File, ...]
     let uploadTargetParentId = "";
     let uploadTargetFolderPath = "全部文件";
     let uploadPollTimer = null;
 
     let nasFilePickerCallback = null;
-    let nasFilePickerSelectedFile = null;
+    let nasFilePickerSelectedFiles = new Map(); // path -> { path, name, size }
     let nasFilePickerCurrentPath = "";
+    let nasFilePickerCurrentFiles = []; // files in currently viewed folder
 
     function openUploadModal() {
       // 1. Initialize destination cloud folder: prefer currently viewed folder
@@ -8236,24 +8334,21 @@ function escapeHtml(str) {
       }
 
       // 2. Reset inputs and state
-      selectedUploadFile = null;
-      selectedNasFile = null;
+      selectedUploadFiles = [];
+      selectedNasFiles = [];
       if (uploadPollTimer) {
         clearInterval(uploadPollTimer);
         uploadPollTimer = null;
       }
 
-      const uploadFileNameText = document.getElementById("uploadFileNameText");
-      if (uploadFileNameText) uploadFileNameText.innerText = "点击选择或拖拽本机文件到此处";
+      renderBrowserSelectedFiles();
+      renderNasSelectedFiles();
 
       const fileInput = document.getElementById("uploadFileInput");
       if (fileInput) fileInput.value = "";
 
       const manualPathInput = document.getElementById("uploadNasManualPath");
       if (manualPathInput) manualPathInput.value = "";
-
-      document.getElementById("uploadNasSelectedCard").style.display = "none";
-      document.getElementById("uploadNasEmptyCard").style.display = "block";
 
       document.getElementById("uploadProgressSection").style.display = "none";
       document.getElementById("startUploadBtn").disabled = false;
@@ -8299,49 +8394,205 @@ function escapeHtml(str) {
       return "📄";
     }
 
-    function handleNasFileChosen(filePath, fileName, fileSize) {
-      selectedNasFile = { path: filePath, name: fileName, size: fileSize };
-      document.getElementById("uploadNasFileName").innerText = fileName;
-      document.getElementById("uploadNasFilePath").innerText = filePath;
-      document.getElementById("uploadNasFileSize").innerText = formatBytes(fileSize);
-      document.getElementById("uploadNasFileIcon").innerText = getFileIcon(fileName);
-      document.getElementById("uploadNasManualPath").value = filePath;
+    // --- NAS Selection Handlers ---
+    function handleNasFileChosen(filesOrPath, fileName, fileSize) {
+      if (Array.isArray(filesOrPath)) {
+        selectedNasFiles = filesOrPath;
+      } else if (filesOrPath) {
+        selectedNasFiles = [{ path: filesOrPath, name: fileName || filesOrPath.split("/").pop(), size: fileSize || 0 }];
+      }
+      renderNasSelectedFiles();
+    }
 
-      document.getElementById("uploadNasSelectedCard").style.display = "block";
-      document.getElementById("uploadNasEmptyCard").style.display = "none";
+    function removeNasSelectedFile(idx) {
+      if (idx >= 0 && idx < selectedNasFiles.length) {
+        selectedNasFiles.splice(idx, 1);
+        renderNasSelectedFiles();
+      }
+    }
+
+    function clearNasSelectedFiles() {
+      selectedNasFiles = [];
+      renderNasSelectedFiles();
     }
 
     function handleNasManualPathChange(path) {
       const val = (path || "").trim();
       if (!val) {
-        selectedNasFile = null;
-        document.getElementById("uploadNasSelectedCard").style.display = "none";
-        document.getElementById("uploadNasEmptyCard").style.display = "block";
+        selectedNasFiles = [];
+        renderNasSelectedFiles();
         return;
       }
-      const fileName = val.split("/").filter(Boolean).pop() || "未知文件";
-      selectedNasFile = { path: val, name: fileName, size: 0 };
-      document.getElementById("uploadNasFileName").innerText = fileName;
-      document.getElementById("uploadNasFilePath").innerText = val;
-      document.getElementById("uploadNasFileSize").innerText = "待检测";
-      document.getElementById("uploadNasFileIcon").innerText = getFileIcon(fileName);
-      document.getElementById("uploadNasSelectedCard").style.display = "block";
-      document.getElementById("uploadNasEmptyCard").style.display = "none";
+      const parts = val.replaceAll(String.fromCharCode(13), "").replaceAll(String.fromCharCode(10), ",").replaceAll(";", ",").split(",").map(p => p.trim()).filter(Boolean);
+      selectedNasFiles = parts.map(p => {
+        const fileName = p.split("/").filter(Boolean).pop() || "未知文件";
+        return { path: p, name: fileName, size: 0 };
+      });
+      renderNasSelectedFiles();
     }
 
-    function handleUploadSelect(input) {
-      if (input.files && input.files[0]) {
-        selectedUploadFile = input.files[0];
-        document.getElementById("uploadFileNameText").innerText = `已选择: ${selectedUploadFile.name} (${formatBytes(selectedUploadFile.size)})`;
+    function renderNasSelectedFiles() {
+      const card = document.getElementById("uploadNasSelectedCard");
+      const emptyCard = document.getElementById("uploadNasEmptyCard");
+      const listEl = document.getElementById("uploadNasFileList");
+      const summaryEl = document.getElementById("uploadNasSelectedSummary");
+      const manualInput = document.getElementById("uploadNasManualPath");
+
+      if (!card || !emptyCard) return;
+
+      if (selectedNasFiles.length === 0) {
+        card.style.display = "none";
+        emptyCard.style.display = "block";
+        if (manualInput) manualInput.value = "";
+        return;
       }
+
+      card.style.display = "block";
+      emptyCard.style.display = "none";
+
+      let totalBytes = 0;
+      for (const f of selectedNasFiles) totalBytes += (f.size || 0);
+
+      if (summaryEl) {
+        summaryEl.innerText = `已选择 ${selectedNasFiles.length} 个 NAS 文件${totalBytes > 0 ? " (共 " + formatBytes(totalBytes) + ")" : ""}`;
+      }
+
+      if (manualInput) {
+        manualInput.value = selectedNasFiles.map(f => f.path).join(", ");
+      }
+
+      let html = "";
+      selectedNasFiles.forEach((f, idx) => {
+        const icon = getFileIcon(f.name);
+        html += `
+          <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: 6px; font-size: 12px; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+              <span style="font-size: 15px; flex-shrink: 0;">${icon}</span>
+              <div style="min-width: 0; flex: 1;">
+                <div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-main); font-weight: 500;" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
+                <div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); font-size: 10.5px; font-family: monospace;" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+              <span style="font-size: 11px; font-family: monospace; color: var(--text-muted);">${f.size ? formatBytes(f.size) : '--'}</span>
+              <button type="button" onclick="removeNasSelectedFile(${idx})" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 0 4px; line-height: 1;" title="移除此文件">&times;</button>
+            </div>
+          </div>
+        `;
+      });
+      if (listEl) listEl.innerHTML = html;
+    }
+
+    // --- Browser Selection Handlers ---
+    function handleUploadSelect(input) {
+      if (input.files && input.files.length > 0) {
+        addBrowserUploadFiles(Array.from(input.files));
+        input.value = "";
+      }
+    }
+
+    function handleUploadDragOver(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dz = document.getElementById("uploadBrowserDropzone");
+      if (dz) dz.style.borderColor = "var(--primary)";
+    }
+
+    function handleUploadDragLeave(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dz = document.getElementById("uploadBrowserDropzone");
+      if (dz) dz.style.borderColor = "var(--border)";
+    }
+
+    function handleUploadDrop(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dz = document.getElementById("uploadBrowserDropzone");
+      if (dz) dz.style.borderColor = "var(--border)";
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        addBrowserUploadFiles(Array.from(e.dataTransfer.files));
+      }
+    }
+
+    function addBrowserUploadFiles(files) {
+      if (!files || files.length === 0) return;
+      for (const f of files) {
+        if (!selectedUploadFiles.some(existing => existing.name === f.name && existing.size === f.size && existing.lastModified === f.lastModified)) {
+          selectedUploadFiles.push(f);
+        }
+      }
+      renderBrowserSelectedFiles();
+    }
+
+    function removeBrowserSelectedFile(idx) {
+      if (idx >= 0 && idx < selectedUploadFiles.length) {
+        selectedUploadFiles.splice(idx, 1);
+        renderBrowserSelectedFiles();
+      }
+    }
+
+    function clearBrowserSelectedFiles() {
+      selectedUploadFiles = [];
+      const fileInput = document.getElementById("uploadFileInput");
+      if (fileInput) fileInput.value = "";
+      renderBrowserSelectedFiles();
+    }
+
+    function renderBrowserSelectedFiles() {
+      const card = document.getElementById("uploadBrowserSelectedCard");
+      const listEl = document.getElementById("uploadBrowserFileList");
+      const summaryEl = document.getElementById("uploadBrowserSelectedSummary");
+      const textEl = document.getElementById("uploadFileNameText");
+      if (!card || !listEl) return;
+
+      if (selectedUploadFiles.length === 0) {
+        card.style.display = "none";
+        if (textEl) textEl.innerText = "点击选择或拖拽多个本机电脑文件到此处";
+        return;
+      }
+
+      card.style.display = "block";
+      if (textEl) textEl.innerText = `已选 ${selectedUploadFiles.length} 个文件，可继续点击或拖拽追加`;
+
+      let totalSize = 0;
+      for (const f of selectedUploadFiles) totalSize += (f.size || 0);
+
+      if (summaryEl) {
+        summaryEl.innerText = `已选择 ${selectedUploadFiles.length} 个本机文件 (共 ${formatBytes(totalSize)})`;
+      }
+
+      let html = "";
+      selectedUploadFiles.forEach((f, idx) => {
+        const icon = getFileIcon(f.name);
+        html += `
+          <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: 6px; font-size: 12px; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+              <span style="font-size: 15px; flex-shrink: 0;">${icon}</span>
+              <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-main); font-weight: 500;" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+              <span style="font-size: 11px; font-family: monospace; color: var(--text-muted);">${formatBytes(f.size)}</span>
+              <button type="button" onclick="removeBrowserSelectedFile(${idx})" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px; padding: 0 4px; line-height: 1;" title="移除此文件">&times;</button>
+            </div>
+          </div>
+        `;
+      });
+      listEl.innerHTML = html;
     }
 
     // ================= NAS FILE PICKER =================
     function openNasFilePickerModal(callback, initPath = "") {
       nasFilePickerCallback = callback;
-      nasFilePickerSelectedFile = null;
-      document.getElementById("confirmNasFilePickerBtn").disabled = true;
-      document.getElementById("nasFilePickerFooterPath").innerText = "未选择";
+      nasFilePickerSelectedFiles.clear();
+      if (Array.isArray(selectedNasFiles) && selectedNasFiles.length > 0) {
+        selectedNasFiles.forEach(f => {
+          if (f && f.path) {
+            nasFilePickerSelectedFiles.set(f.path, { path: f.path, name: f.name, size: f.size || 0 });
+          }
+        });
+      }
+      updateNasFilePickerFooter();
       openModal("nasFilePickerModal");
       loadNasFilePickerList(initPath || "");
     }
@@ -8380,6 +8631,7 @@ function escapeHtml(str) {
         const json = await res.json();
         const folders = json.folders || [];
         const files = json.files || [];
+        nasFilePickerCurrentFiles = files;
 
         if (folders.length === 0 && files.length === 0) {
           container.innerHTML = `
@@ -8417,12 +8669,13 @@ function escapeHtml(str) {
         files.forEach(f => {
           const div = document.createElement("div");
           const icon = getFileIcon(f.name);
-          const isSelected = nasFilePickerSelectedFile && (nasFilePickerSelectedFile.path === f.path);
+          const isSelected = nasFilePickerSelectedFiles.has(f.path);
           div.className = "fs-folder-item" + (isSelected ? " selected" : "");
           div.dataset.path = f.path;
           div.style.cursor = "pointer";
           div.innerHTML = `
-            <div class="fs-folder-left" style="flex: 1; min-width: 0;">
+            <div class="fs-folder-left" style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;">
+              <input type="checkbox" ${isSelected ? "checked" : ""} class="nas-picker-cb" style="pointer-events: none; margin: 0; cursor: pointer; accent-color: var(--primary);">
               <span style="font-size: 16px; flex-shrink: 0;">${icon}</span>
               <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: ${isSelected ? '600' : '400'}; color: var(--text-main);" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
             </div>
@@ -8430,33 +8683,95 @@ function escapeHtml(str) {
               ${formatBytes(f.size)}
             </div>
           `;
-          div.onclick = () => selectNasFilePickerItem(f.path, f.name, f.size);
+          div.onclick = () => toggleNasFilePickerItem(f.path, f.name, f.size);
           container.appendChild(div);
         });
+
+        updateNasFilePickerFooter();
 
       } catch (e) {
         container.innerHTML = `<div style="text-align: center; color: #ef4444; padding: 24px;">加载失败: ${escapeHtml(String(e))}</div>`;
       }
     }
 
-    function selectNasFilePickerItem(filePath, fileName, fileSize) {
-      nasFilePickerSelectedFile = { path: filePath, name: fileName, size: fileSize };
-      document.getElementById("nasFilePickerFooterPath").innerText = `${fileName} (${formatBytes(fileSize)})`;
-      document.getElementById("confirmNasFilePickerBtn").disabled = false;
+    function toggleNasFilePickerItem(filePath, fileName, fileSize) {
+      if (nasFilePickerSelectedFiles.has(filePath)) {
+        nasFilePickerSelectedFiles.delete(filePath);
+      } else {
+        nasFilePickerSelectedFiles.set(filePath, { path: filePath, name: fileName, size: fileSize });
+      }
+      refreshNasFilePickerDomSelection();
+      updateNasFilePickerFooter();
+    }
 
-      document.querySelectorAll("#nasFilePickerList .fs-folder-item").forEach(el => {
-        if (el.dataset.path === filePath) {
-          el.classList.add("selected");
-        } else {
-          el.classList.remove("selected");
-        }
+    function toggleNasFilePickerSelectAll() {
+      if (!nasFilePickerCurrentFiles || nasFilePickerCurrentFiles.length === 0) return;
+      const allSelected = nasFilePickerCurrentFiles.every(f => nasFilePickerSelectedFiles.has(f.path));
+      if (allSelected) {
+        nasFilePickerCurrentFiles.forEach(f => nasFilePickerSelectedFiles.delete(f.path));
+      } else {
+        nasFilePickerCurrentFiles.forEach(f => {
+          nasFilePickerSelectedFiles.set(f.path, { path: f.path, name: f.name, size: f.size });
+        });
+      }
+      refreshNasFilePickerDomSelection();
+      updateNasFilePickerFooter();
+    }
+
+    function clearNasFilePickerSelection() {
+      nasFilePickerSelectedFiles.clear();
+      refreshNasFilePickerDomSelection();
+      updateNasFilePickerFooter();
+    }
+
+    function refreshNasFilePickerDomSelection() {
+      const items = document.querySelectorAll("#nasFilePickerList .fs-folder-item");
+      items.forEach(el => {
+        const p = el.dataset.path;
+        if (!p) return;
+        const isSel = nasFilePickerSelectedFiles.has(p);
+        if (isSel) el.classList.add("selected");
+        else el.classList.remove("selected");
+        const cb = el.querySelector(".nas-picker-cb");
+        if (cb) cb.checked = isSel;
       });
     }
 
+    function updateNasFilePickerFooter() {
+      const count = nasFilePickerSelectedFiles.size;
+      let totalBytes = 0;
+      for (const f of nasFilePickerSelectedFiles.values()) {
+        totalBytes += (f.size || 0);
+      }
+      const footerEl = document.getElementById("nasFilePickerFooterPath");
+      const confirmBtn = document.getElementById("confirmNasFilePickerBtn");
+      if (count === 0) {
+        if (footerEl) footerEl.innerText = "未选择任何文件";
+        if (confirmBtn) {
+          confirmBtn.disabled = true;
+          confirmBtn.innerText = "确定选择文件";
+        }
+      } else if (count === 1) {
+        const item = Array.from(nasFilePickerSelectedFiles.values())[0];
+        if (footerEl) footerEl.innerText = `${item.name} (${formatBytes(item.size)})`;
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.innerText = `确定选择此文件 (1 个)`;
+        }
+      } else {
+        if (footerEl) footerEl.innerText = `已选 ${count} 个文件 (共 ${formatBytes(totalBytes)})`;
+        if (confirmBtn) {
+          confirmBtn.disabled = false;
+          confirmBtn.innerText = `确定选择 (${count} 个文件)`;
+        }
+      }
+    }
+
     function confirmNasFilePicker() {
-      if (!nasFilePickerSelectedFile) return;
+      const selectedList = Array.from(nasFilePickerSelectedFiles.values());
+      if (selectedList.length === 0) return;
       if (typeof nasFilePickerCallback === "function") {
-        nasFilePickerCallback(nasFilePickerSelectedFile.path, nasFilePickerSelectedFile.name, nasFilePickerSelectedFile.size);
+        nasFilePickerCallback(selectedList);
       }
       closeModal("nasFilePickerModal");
     }
@@ -8464,12 +8779,12 @@ function escapeHtml(str) {
     // ================= SUBMIT UPLOAD =================
     async function submitUpload() {
       if (activeUploadTab === "nas") {
-        if (!selectedNasFile || !selectedNasFile.path) {
+        if (!selectedNasFiles || selectedNasFiles.length === 0) {
           alert("请先选择 NAS 上的文件");
           return;
         }
       } else {
-        if (!selectedUploadFile) {
+        if (!selectedUploadFiles || selectedUploadFiles.length === 0) {
           alert("请先选择要上传的本机文件");
           return;
         }
@@ -8477,77 +8792,165 @@ function escapeHtml(str) {
 
       document.getElementById("startUploadBtn").disabled = true;
       document.getElementById("uploadProgressSection").style.display = "block";
-      document.getElementById("uploadStatusLabel").innerText = "正在发起上传...";
+      document.getElementById("uploadStatusLabel").innerText = "正在准备上传...";
       document.getElementById("uploadProgressBar").style.width = "5%";
       document.getElementById("uploadPctLabel").innerText = "5%";
 
       try {
         if (activeUploadTab === "nas") {
-          // Direct NAS file upload
-          const payload = {
-            source: "nas",
-            nasPath: selectedNasFile.path,
-            parentId: uploadTargetParentId || "",
-            customName: selectedNasFile.name || undefined
-          };
+          const paths = selectedNasFiles.map(f => f.path);
+          if (paths.length === 1) {
+            // Single NAS file: start & poll progress inside modal
+            const payload = {
+              source: "nas",
+              nasPaths: paths,
+              parentId: uploadTargetParentId || "",
+              customName: selectedNasFiles[0].name || undefined
+            };
 
-          const res = await fetch("/api/upload", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          const data = await res.json();
-          if (!res.ok || data.error) {
-            throw new Error(data.error || "发起上传失败");
+            const res = await fetch("/api/upload", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok || data.error) {
+              throw new Error(data.error || "发起上传失败");
+            }
+            pollUploadProgress(data.uploadId, false);
+          } else {
+            // Multiple NAS files: batch create
+            document.getElementById("uploadStatusLabel").innerText = `正在批量创建 ${paths.length} 个上传任务...`;
+            document.getElementById("uploadProgressBar").style.width = "40%";
+            document.getElementById("uploadPctLabel").innerText = "40%";
+
+            const payload = {
+              source: "nas",
+              nasPaths: paths,
+              parentId: uploadTargetParentId || ""
+            };
+
+            const res = await fetch("/api/upload", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok || data.error) {
+              throw new Error(data.error || "批量创建上传任务失败");
+            }
+
+            const count = data.count || paths.length;
+            document.getElementById("uploadProgressBar").style.width = "100%";
+            document.getElementById("uploadPctLabel").innerText = "100%";
+            document.getElementById("uploadStatusLabel").innerText = `✅ 已成功添加 ${count} 个 NAS 文件的上传任务！`;
+            showToast(`已成功添加 ${count} 个上传任务，正在后台极速秒传入库！`);
+
+            setTimeout(() => {
+              closeModal("uploadModal");
+              if (currentView === "files") loadFiles(currentParentId);
+            }, 1200);
           }
-          pollUploadProgress(data.uploadId, false);
 
         } else {
-          // Browser file upload via multipart
-          const formData = new FormData();
-          formData.append("file", selectedUploadFile);
-          formData.append("parentId", uploadTargetParentId || "");
+          // Browser Local Files Upload
+          const total = selectedUploadFiles.length;
+          if (total === 1) {
+            // Single file upload via multipart with progress
+            const file = selectedUploadFiles[0];
+            const formData = new FormData();
+            formData.append("file", file);
+            formData.append("parentId", uploadTargetParentId || "");
 
-          const xhr = new XMLHttpRequest();
-          xhr.open("POST", "/api/upload");
-          xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-              const pct = Math.floor((e.loaded / e.total) * 100);
-              const mapped = Math.min(50, Math.floor(pct * 0.5));
-              document.getElementById("uploadProgressBar").style.width = mapped + "%";
-              document.getElementById("uploadPctLabel").innerText = mapped + "%";
-              document.getElementById("uploadStatusLabel").innerText = `正在传输文件至 NAS 暂存 (${formatBytes(e.loaded)} / ${formatBytes(e.total)})...`;
-            }
-          };
-          xhr.onload = () => {
-            if (xhr.status === 200) {
-              try {
-                const data = JSON.parse(xhr.responseText);
-                if (data.uploadId) {
-                  document.getElementById("uploadProgressBar").style.width = "50%";
-                  document.getElementById("uploadPctLabel").innerText = "50%";
-                  document.getElementById("uploadStatusLabel").innerText = "文件已送达 NAS，正在云端校验入库...";
-                  pollUploadProgress(data.uploadId, true);
-                } else {
+            const xhr = new XMLHttpRequest();
+            xhr.open("POST", "/api/upload");
+            xhr.upload.onprogress = (e) => {
+              if (e.lengthComputable) {
+                const pct = Math.floor((e.loaded / e.total) * 100);
+                const mapped = Math.min(50, Math.floor(pct * 0.5));
+                document.getElementById("uploadProgressBar").style.width = mapped + "%";
+                document.getElementById("uploadPctLabel").innerText = mapped + "%";
+                document.getElementById("uploadStatusLabel").innerText = `正在传输文件至 NAS 暂存 (${formatBytes(e.loaded)} / ${formatBytes(e.total)})...`;
+              }
+            };
+            xhr.onload = () => {
+              if (xhr.status === 200) {
+                try {
+                  const data = JSON.parse(xhr.responseText);
+                  if (data.uploadId) {
+                    document.getElementById("uploadProgressBar").style.width = "50%";
+                    document.getElementById("uploadPctLabel").innerText = "50%";
+                    document.getElementById("uploadStatusLabel").innerText = "文件已送达 NAS，正在云端校验入库...";
+                    pollUploadProgress(data.uploadId, true);
+                  } else {
+                    showToast("文件上传成功！");
+                    closeModal("uploadModal");
+                    if (currentView === "files") loadFiles(currentParentId);
+                  }
+                } catch (e) {
                   showToast("文件上传成功！");
                   closeModal("uploadModal");
                   if (currentView === "files") loadFiles(currentParentId);
                 }
-              } catch (e) {
-                showToast("文件上传成功！");
-                closeModal("uploadModal");
-                if (currentView === "files") loadFiles(currentParentId);
+              } else {
+                alert("上传失败: " + xhr.responseText);
+                document.getElementById("startUploadBtn").disabled = false;
               }
-            } else {
-              alert("上传失败: " + xhr.responseText);
+            };
+            xhr.onerror = () => {
+              alert("网络传输错误");
               document.getElementById("startUploadBtn").disabled = false;
+            };
+            xhr.send(formData);
+
+          } else {
+            // Multiple browser files: pipeline stream to NAS one by one
+            let successCount = 0;
+            let failCount = 0;
+
+            for (let i = 0; i < total; i++) {
+              const file = selectedUploadFiles[i];
+              const curPct = Math.round((i / total) * 100);
+              document.getElementById("uploadProgressBar").style.width = `${curPct}%`;
+              document.getElementById("uploadPctLabel").innerText = `${curPct}%`;
+              document.getElementById("uploadStatusLabel").innerText = `正在传输文件 (${i + 1}/${total}): ${file.name} (${formatBytes(file.size)})...`;
+
+              const formData = new FormData();
+              formData.append("file", file);
+              formData.append("parentId", uploadTargetParentId || "");
+
+              try {
+                const fRes = await fetch("/api/upload", {
+                  method: "POST",
+                  body: formData
+                });
+                if (fRes.ok) {
+                  successCount++;
+                } else {
+                  failCount++;
+                  console.warn(`File upload failed: ${file.name}`);
+                }
+              } catch (e) {
+                failCount++;
+                console.warn(`File network error: ${file.name}`, e);
+              }
             }
-          };
-          xhr.onerror = () => {
-            alert("网络传输错误");
-            document.getElementById("startUploadBtn").disabled = false;
-          };
-          xhr.send(formData);
+
+            document.getElementById("uploadProgressBar").style.width = "100%";
+            document.getElementById("uploadPctLabel").innerText = "100%";
+            if (failCount === 0) {
+              document.getElementById("uploadStatusLabel").innerText = `✅ 全部 ${successCount} 个文件已送达 NAS，正在后台入库！`;
+              showToast(`已成功添加 ${successCount} 个文件的上传任务！可在传输列表中查看。`);
+            } else {
+              document.getElementById("uploadStatusLabel").innerText = `⚠️ 传输完成: 成功 ${successCount} 个，失败 ${failCount} 个`;
+              showToast(`传输完成: 成功 ${successCount} 个，失败 ${failCount} 个`);
+            }
+
+            setTimeout(() => {
+              closeModal("uploadModal");
+              if (currentView === "files") loadFiles(currentParentId);
+            }, 1200);
+          }
         }
       } catch (err) {
         alert("上传出错: " + err.message);
@@ -10223,6 +10626,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": True})
             return
 
+        elif path == "/api/logs/report":
+            try:
+                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                cat = body.get("category", "system")
+                lvl = body.get("level", "ERROR").upper()
+                msg = body.get("message", "前端运行异常")
+                det = body.get("details", "")
+                self.app.log(lvl, cat, f"🌐 [Web 前端] {msg}", det)
+                self._send_json({"ok": True})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
         elif path == "/api/settings":
             body = json.loads(self.rfile.read(content_length).decode("utf-8"))
             if "download_dir" in body and body["download_dir"]:
@@ -10807,19 +11223,53 @@ class RequestHandler(BaseHTTPRequestHandler):
                 try:
                     body = json.loads(self.rfile.read(content_length).decode("utf-8"))
                     nas_path = body.get("nasPath", "").strip()
+                    nas_paths = body.get("nasPaths", [])
                     parent_id = body.get("parentId", "").strip()
                     custom_name = body.get("customName", "").strip() or None
-                    if not nas_path:
-                        self._send_json({"error": "请提供 NAS 文件路径 (nasPath)"}, 400)
+
+                    paths_to_upload = []
+                    if isinstance(nas_paths, list):
+                        for p in nas_paths:
+                            if isinstance(p, str) and p.strip():
+                                paths_to_upload.append(p.strip())
+                    if not paths_to_upload and nas_path:
+                        paths_to_upload.append(nas_path)
+
+                    if not paths_to_upload:
+                        self._send_json({"error": "请提供 NAS 文件路径 (nasPath 或 nasPaths)"}, 400)
                         return
-                    if not os.path.exists(nas_path):
-                        self._send_json({"error": f"NAS 文件不存在: {nas_path}"}, 400)
+
+                    upload_ids = []
+                    errors = []
+                    for p in paths_to_upload:
+                        if not os.path.exists(p):
+                            errors.append(f"NAS 文件不存在: {p}")
+                            continue
+                        if os.path.isdir(p):
+                            errors.append(f"所选路径为文件夹，请选择具体文件: {p}")
+                            continue
+                        uid = self.app.start_upload_task(
+                            p,
+                            parent_id=parent_id,
+                            custom_name=custom_name if len(paths_to_upload) == 1 else None,
+                            is_temp=False
+                        )
+                        upload_ids.append(uid)
+
+                    if not upload_ids and errors:
+                        self._send_json({"error": "; ".join(errors)}, 400)
                         return
-                    if os.path.isdir(nas_path):
-                        self._send_json({"error": f"所选路径为文件夹，请选择具体文件上传: {nas_path}"}, 400)
-                        return
-                    upload_id = self.app.start_upload_task(nas_path, parent_id=parent_id, custom_name=custom_name, is_temp=False)
-                    self._send_json({"status": "started", "uploadId": upload_id})
+
+                    resp = {
+                        "status": "started",
+                        "uploadIds": upload_ids,
+                        "count": len(upload_ids)
+                    }
+                    if upload_ids:
+                        resp["uploadId"] = upload_ids[0]
+                    if errors:
+                        resp["warnings"] = errors
+                    self._send_json(resp)
                 except Exception as e:
                     self._send_json({"error": str(e)}, 500)
                 return
