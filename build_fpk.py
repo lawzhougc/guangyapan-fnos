@@ -13,7 +13,7 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
         pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 
 def build_package(target_arch="x86_64"):
     is_arm = target_arch.lower() in ("arm", "arm64", "aarch64")
@@ -216,7 +216,7 @@ install_type="root"
 checkport="false"
 micro_app="true"
 disable_authorization_path="true"
-changelog="{VERSION}: [{arch_tag.upper()} 架构 · chaos 适配版] 1. 彻底解决套件升级后配置丢失问题：下载配置目录、STRM 影视库映射设置、并发任务数与登录状态等全面持久化至 fnOS 原生应用数据目录（@appdata），跨版本升级、覆盖安装 100% 自动无缝继承保留，无需重复配置；2. 增加升级前置自动备份与历史配置智能热迁移机制（自动从旧版本目录恢复历史配置与 STRM 设定）；3. 设置页面与 STRM 页面新增持久化保护状态提示。"
+changelog="{VERSION}: [{arch_tag.upper()} 架构 · chaos 适配版] 1. 修复单文件 BT 磁力链及直链离线任务提交后云端返回“参数错误 (errCode 112)”的缺陷：解析资源时自动记录是否存在子文件列表（hasSubfiles），对单文件磁链/种子/直链自动剥离 fileIndexes 参数；2. 优化云添加日志准确性，记录真实云任务 ID 并对异常返回进行告警；3. 完整继承文件多选批量上传与 @appdata 配置持久化保护。"
 """
     with open(os.path.join(pkg_root, "manifest"), "w", encoding="utf-8", newline="\n") as f:
         f.write(manifest_content)

@@ -13,7 +13,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from .client import GuangyapanClient
 from .downloader import FileDownloader, fix_permissions, format_size, format_speed
 
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.2.7"
 GITHUB_REPO_URL = "https://github.com/lawzhougc/guangyapan-fnos"
 _VERSION_CACHE = {"last_check": 0, "data": None}
 
@@ -4050,7 +4050,7 @@ HTML_PAGE = """<!DOCTYPE html>
             <div class="setting-card">
               <div class="setting-card-title">ℹ️ 应用介绍与更新检查</div>
               <div class="setting-card-desc">
-                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.6</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
+                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.7</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
               </div>
               <div style="background: var(--bg-input); padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); font-size: 12px; margin-bottom: 4px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px; flex-wrap: wrap;">
@@ -4831,7 +4831,7 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   
-  <!-- Modal: Official Guangyapan Login (QR Code / Token) -->
+  <!-- Modal: Official Guangyapan Login (QR Code / SMS / Token) -->
   <div class="modal-backdrop" id="loginModal" onclick="if(event.target===this)closeLoginModal()">
     <div class="modal" style="width: 460px; max-width: 95vw; overflow-y: auto;">
       <div class="modal-header">
@@ -4845,7 +4845,8 @@ HTML_PAGE = """<!DOCTYPE html>
       <!-- Tab Buttons -->
       <div class="subtabs" style="margin-bottom: 16px;">
         <div class="subtabs-left" style="width: 100%;">
-          <button class="subtab-btn active" id="tabLoginQr" onclick="switchLoginTab('qr')" style="flex: 1; text-align: center;">📱 官方扫码登录（推荐）</button>
+          <button class="subtab-btn active" id="tabLoginQr" onclick="switchLoginTab('qr')" style="flex: 1; text-align: center;">📱 扫码登录</button>
+          <button class="subtab-btn" id="tabLoginSms" onclick="switchLoginTab('sms')" style="flex: 1; text-align: center;">💬 短信验证</button>
           <button class="subtab-btn" id="tabLoginToken" onclick="switchLoginTab('token')" style="flex: 1; text-align: center;">🔑 Token 导入</button>
         </div>
       </div>
@@ -4875,7 +4876,30 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Tab 2: Token Login -->
+      <!-- Tab 2: SMS Verification Login -->
+      <div id="loginTabContentSms" style="display: none; flex-direction: column; gap: 14px; padding: 6px 0 10px 0;">
+        <div style="font-size: 12.5px; color: var(--text-muted); line-height: 1.5;">
+          使用手机号码获取短信验证码直接登录光鸭网盘账号：
+        </div>
+        <div>
+          <label style="font-size: 12px; font-weight: 600; margin-bottom: 6px; display: block;">手机号码</label>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="padding: 8px 12px; background: var(--bg-tertiary, rgba(148,163,184,0.12)); border: 1px solid var(--border); border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--text-secondary); user-select: none;">+86</span>
+            <input type="tel" id="inputSmsPhone" maxlength="11" inputmode="numeric" placeholder="请输入 11 位手机号" style="flex: 1;" oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,11); clearSmsLoginMsg();" onkeydown="if(event.key==='Enter')submitSmsLogin()">
+          </div>
+        </div>
+        <div>
+          <label style="font-size: 12px; font-weight: 600; margin-bottom: 6px; display: block;">短信验证码</label>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <input type="text" id="inputSmsCode" maxlength="6" inputmode="numeric" placeholder="请输入短信验证码" style="flex: 1;" oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6); clearSmsLoginMsg();" onkeydown="if(event.key==='Enter')submitSmsLogin()">
+            <button type="button" class="btn-outline" id="btnSendSmsCode" style="white-space: nowrap; min-width: 118px; justify-content: center; padding: 8px 14px;" onclick="sendSmsCode()">获取验证码</button>
+          </div>
+        </div>
+        <div id="smsLoginMsg" style="display: none; font-size: 12px; padding: 8px 10px; border-radius: 8px; line-height: 1.4;"></div>
+        <button type="button" class="btn-primary" id="btnSubmitSmsLogin" style="margin-top: 4px; justify-content: center; padding: 10px 20px;" onclick="submitSmsLogin()">立即登录</button>
+      </div>
+
+      <!-- Tab 3: Token Login -->
       <div id="loginTabContentToken" style="display: none; flex-direction: column; gap: 12px; padding: 6px 0 10px 0;">
         <div style="font-size: 12.5px; color: var(--text-muted); line-height: 1.5;">
           支持填入已有光鸭网盘账号的 <code>Access Token</code> 及 <code>Refresh Token</code>：
@@ -8254,7 +8278,7 @@ function escapeHtml(str) {
       if (!resolvedCloudData) return;
       const cbs = Array.from(document.querySelectorAll(".cloud-file-cb"));
       let selectedIndexes = null;
-      if (cbs.length > 0) {
+      if (cbs.length > 0 && resolvedCloudData.hasSubfiles !== false) {
         const checked = cbs.filter(cb => cb.checked);
         if (checked.length === 0) {
           alert("请至少勾选一个要下载的文件！");
@@ -9411,6 +9435,12 @@ function escapeHtml(str) {
     let currentAuthUrl = "";
     let devicePollTimer = null;
     let isLoggedIn = false;
+    let currentSmsVerificationId = "";
+    let currentSmsIsUser = true;
+    let smsCountdownSec = 0;
+    let smsCountdownTimer = null;
+    let isSendingSms = false;
+    let isSubmittingSms = false;
 
     function openLoginModal() {
       openModal("loginModal");
@@ -9427,16 +9457,168 @@ function escapeHtml(str) {
     }
 
     function switchLoginTab(tab) {
-      if (tab === 'qr') {
-        document.getElementById("tabLoginQr").classList.add("active");
-        document.getElementById("tabLoginToken").classList.remove("active");
-        document.getElementById("loginTabContentQr").style.display = "flex";
-        document.getElementById("loginTabContentToken").style.display = "none";
+      const qrBtn = document.getElementById("tabLoginQr");
+      const smsBtn = document.getElementById("tabLoginSms");
+      const tokenBtn = document.getElementById("tabLoginToken");
+      const qrPane = document.getElementById("loginTabContentQr");
+      const smsPane = document.getElementById("loginTabContentSms");
+      const tokenPane = document.getElementById("loginTabContentToken");
+
+      if (qrBtn) qrBtn.classList.toggle("active", tab === "qr");
+      if (smsBtn) smsBtn.classList.toggle("active", tab === "sms");
+      if (tokenBtn) tokenBtn.classList.toggle("active", tab === "token");
+
+      if (qrPane) qrPane.style.display = tab === "qr" ? "flex" : "none";
+      if (smsPane) smsPane.style.display = tab === "sms" ? "flex" : "none";
+      if (tokenPane) tokenPane.style.display = tab === "token" ? "flex" : "none";
+    }
+
+    function showSmsLoginMsg(text, isError = true) {
+      const el = document.getElementById("smsLoginMsg");
+      if (!el) return;
+      if (!text) {
+        el.style.display = "none";
+        el.innerText = "";
+        return;
+      }
+      el.style.display = "block";
+      el.style.background = isError ? "rgba(239, 68, 68, 0.12)" : "rgba(16, 185, 129, 0.12)";
+      el.style.color = isError ? "#ef4444" : "#10b981";
+      el.style.border = isError ? "1px solid rgba(239, 68, 68, 0.28)" : "1px solid rgba(16, 185, 129, 0.28)";
+      el.innerText = text;
+    }
+
+    function clearSmsLoginMsg() {
+      showSmsLoginMsg("", false);
+    }
+
+    function updateSmsBtnState() {
+      const btn = document.getElementById("btnSendSmsCode");
+      if (!btn) return;
+      if (isSendingSms) {
+        btn.disabled = true;
+        btn.innerText = "发送中...";
+      } else if (smsCountdownSec > 0) {
+        btn.disabled = true;
+        btn.innerText = smsCountdownSec + "s 后重发";
       } else {
-        document.getElementById("tabLoginToken").classList.add("active");
-        document.getElementById("tabLoginQr").classList.remove("active");
-        document.getElementById("loginTabContentToken").style.display = "flex";
-        document.getElementById("loginTabContentQr").style.display = "none";
+        btn.disabled = false;
+        btn.innerText = "获取验证码";
+      }
+    }
+
+    async function sendSmsCode() {
+      if (isSendingSms || smsCountdownSec > 0) return;
+      const phoneInput = document.getElementById("inputSmsPhone");
+      const phone = (phoneInput ? phoneInput.value : "").replace(/[^0-9]/g, "");
+      if (!/^1[0-9]{10}$/.test(phone)) {
+        showSmsLoginMsg("❌ 请输入正确的 11 位手机号码", true);
+        if (phoneInput) phoneInput.focus();
+        return;
+      }
+      isSendingSms = true;
+      clearSmsLoginMsg();
+      updateSmsBtnState();
+      try {
+        const res = await fetch("/api/auth/send-sms", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone: phone, phone_prefix: "+86" })
+        });
+        const data = await res.json();
+        if (data.status === "success" && data.verification_id) {
+          currentSmsVerificationId = data.verification_id;
+          currentSmsIsUser = data.is_user !== false;
+          showSmsLoginMsg("✅ 验证码已发送至您的手机，请注意查收", false);
+          showToast("📨 短信验证码已发送");
+          const codeInput = document.getElementById("inputSmsCode");
+          if (codeInput) codeInput.focus();
+          smsCountdownSec = 60;
+          if (smsCountdownTimer) clearInterval(smsCountdownTimer);
+          smsCountdownTimer = setInterval(() => {
+            smsCountdownSec = Math.max(0, smsCountdownSec - 1);
+            updateSmsBtnState();
+            if (smsCountdownSec <= 0 && smsCountdownTimer) {
+              clearInterval(smsCountdownTimer);
+              smsCountdownTimer = null;
+            }
+          }, 1000);
+        } else {
+          showSmsLoginMsg("❌ " + (data.error || "发送验证码失败，请稍后重试"), true);
+        }
+      } catch (e) {
+        showSmsLoginMsg("❌ 发送请求异常: " + e.message, true);
+      } finally {
+        isSendingSms = false;
+        updateSmsBtnState();
+      }
+    }
+
+    async function submitSmsLogin() {
+      if (isSubmittingSms) return;
+      const phoneInput = document.getElementById("inputSmsPhone");
+      const codeInput = document.getElementById("inputSmsCode");
+      const phone = (phoneInput ? phoneInput.value : "").replace(/[^0-9]/g, "");
+      const code = (codeInput ? codeInput.value : "").replace(/[^0-9]/g, "");
+
+      if (!/^1[0-9]{10}$/.test(phone)) {
+        showSmsLoginMsg("❌ 请输入正确的 11 位手机号码", true);
+        if (phoneInput) phoneInput.focus();
+        return;
+      }
+      if (!currentSmsVerificationId) {
+        showSmsLoginMsg("❌ 请先点击【获取验证码】", true);
+        return;
+      }
+      if (!code) {
+        showSmsLoginMsg("❌ 请输入短信验证码", true);
+        if (codeInput) codeInput.focus();
+        return;
+      }
+
+      isSubmittingSms = true;
+      const submitBtn = document.getElementById("btnSubmitSmsLogin");
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerText = "正在登录...";
+      }
+      clearSmsLoginMsg();
+
+      try {
+        const res = await fetch("/api/auth/sms-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            phone: phone,
+            phone_prefix: "+86",
+            verification_code: code,
+            verification_id: currentSmsVerificationId,
+            is_user: currentSmsIsUser
+          })
+        });
+        const data = await res.json();
+        if (data.status === "success") {
+          showSmsLoginMsg("✅ 登录成功！正在加载网盘数据...", false);
+          showToast("🎉 手机号验证登录成功，欢迎使用光鸭网盘！");
+          if (codeInput) codeInput.value = "";
+          currentSmsVerificationId = "";
+          setTimeout(() => {
+            closeLoginModal();
+            initUser();
+            loadFiles();
+            loadCloudTasks();
+          }, 500);
+        } else {
+          showSmsLoginMsg("❌ " + (data.error || "验证码登录失败，请检查后重试"), true);
+        }
+      } catch (e) {
+        showSmsLoginMsg("❌ 登录异常: " + e.message, true);
+      } finally {
+        isSubmittingSms = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerText = "立即登录";
+        }
       }
     }
 
@@ -10605,13 +10787,48 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json(res)
             return
 
+        elif path == "/api/auth/send-sms":
+            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
+            phone = str(body.get("phone", "")).strip()
+            phone_prefix = str(body.get("phone_prefix", "+86")).strip() or "+86"
+            res = self.app.client.send_sms_code(phone, phone_prefix=phone_prefix)
+            if res.get("status") == "success":
+                masked = phone[:3] + "****" + phone[-4:] if len(phone) >= 7 else phone
+                self.app.log("INFO", "system", f"📲 已向手机号 {masked} 发送登录短信验证码")
+            else:
+                self.app.log("WARN", "system", "❌ 发送短信验证码失败", f"原因: {res.get('message')}")
+            self._send_json(res)
+            return
+
+        elif path == "/api/auth/sms-login":
+            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
+            phone = str(body.get("phone", "")).strip()
+            verification_code = str(body.get("verification_code", "")).strip()
+            verification_id = str(body.get("verification_id", "")).strip()
+            is_user = bool(body.get("is_user", True))
+            phone_prefix = str(body.get("phone_prefix", "+86")).strip() or "+86"
+            res = self.app.client.login_with_sms_code(
+                phone=phone,
+                verification_code=verification_code,
+                verification_id=verification_id,
+                is_user=is_user,
+                phone_prefix=phone_prefix
+            )
+            if res.get("status") == "success":
+                masked = phone[:3] + "****" + phone[-4:] if len(phone) >= 7 else phone
+                self.app.log("SUCCESS", "system", f"🔑 用户通过手机号 ({masked}) 短信验证码成功登录网盘")
+            else:
+                self.app.log("WARN", "system", "❌ 用户手机验证码登录失败", f"错误: {res.get('message')}")
+            self._send_json(res)
+            return
+
         elif path == "/api/auth/token-login":
             body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
             res = self.app.client.login_with_tokens(body.get("access_token", ""), body.get("refresh_token", ""))
-            if res.get("code") == 0:
+            if res.get("status") == "success" or res.get("code") == 0:
                 self.app.log("SUCCESS", "system", "🔑 用户使用 Token 成功登录网盘")
             else:
-                self.app.log("WARN", "system", "❌ 用户 Token 登录失败", f"错误: {res.get('msg')}")
+                self.app.log("WARN", "system", "❌ 用户 Token 登录失败", f"错误: {res.get('message') or res.get('msg')}")
             self._send_json(res)
             return
 
@@ -10794,6 +11011,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         "totalSize": total_size,
                         "formattedTotalSize": format_size(total_size),
                         "url": magnet_url,
+                        "hasSubfiles": bool(subfiles),
                         "files": files
                     })
                 except Exception as e:
@@ -10833,6 +11051,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                             "totalSize": total_size,
                             "formattedTotalSize": format_size(total_size),
                             "url": url,
+                            "hasSubfiles": bool(subfiles),
                             "files": files
                         })
                     elif url_info:
@@ -10845,6 +11064,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                             "totalSize": file_size,
                             "formattedTotalSize": format_size(file_size),
                             "url": url,
+                            "hasSubfiles": False,
                             "files": [{
                                 "fileIndex": 0,
                                 "fileName": title,
@@ -10861,6 +11081,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                             "totalSize": 0,
                             "formattedTotalSize": "未知大小",
                             "url": url,
+                            "hasSubfiles": False,
                             "files": []
                         })
                 except Exception as e:
@@ -10879,7 +11100,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                     file_indexes=file_indexes,
                     new_name=new_name
                 )
-                self.app.log("SUCCESS", "cloud", f"⚡ 提交磁力离线任务成功: {new_name or '磁力链接'}", f"链接: {(magnet or '')[:60]}...")
+                task_id = (res.get("data") or {}).get("taskId") if isinstance(res, dict) else None
+                if task_id:
+                    self.app.log("SUCCESS", "cloud", f"⚡ 提交磁力离线任务成功: {new_name or '磁力链接'}", f"任务ID: {task_id} | 链接: {(magnet or '')[:60]}...")
+                else:
+                    err_detail = (res.get("msg") or str(res)) if isinstance(res, dict) else str(res)
+                    self.app.log("WARN", "cloud", f"⚠️ 提交磁力离线任务未返回有效任务ID: {new_name or '磁力链接'}", f"返回: {err_detail}")
                 self._send_json(res)
             except Exception as e:
                 self.app.log("ERROR", "cloud", f"❌ 提交磁力离线任务失败: {new_name or '磁力链接'}", f"错误: {e}")

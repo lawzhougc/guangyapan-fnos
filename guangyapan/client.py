@@ -1,8 +1,11 @@
 import json
 import time
 import os
+import re
 import glob
 import shutil
+import hashlib
+import uuid
 import urllib.request
 import urllib.error
 from typing import Dict, Any, Optional, List, Tuple
@@ -220,6 +223,7 @@ class GuangyapanClient:
         self.refresh_token = self.config.get("refresh_token", "")
         self.sub = self.config.get("sub", "")
         self.expires_at = self.config.get("expires_at", 0)
+        self._resolved_subfiles_cache: Dict[str, bool] = {}
 
     def _load_config(self) -> Dict[str, Any]:
         if os.path.exists(self.config_path):
@@ -330,6 +334,224 @@ class GuangyapanClient:
             return json.loads(resp.read().decode("utf-8"))
 
     # ================= Auth & User Session =================
+    def get_device_id(self) -> str:
+        """Get or generate a persistent 32-char device ID for xbase account APIs."""
+        dev_id = (self.config.get("device_id") or "").strip()
+        if not dev_id or len(dev_id) < 16:
+            dev_id = hashlib.md5(str(uuid.uuid4()).encode("utf-8")).hexdigest()
+            self.config["device_id"] = dev_id
+            self._save_config()
+        return dev_id
+
+    def _get_account_headers(self, extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        """Build standard xbase account headers."""
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": self.USER_AGENT,
+            "accept-language": "zh-CN",
+            "x-client-id": self.CLIENT_ID,
+            "x-sdk-version": "0.2.1",
+            "x-protocol-version": "301",
+            "x-platform-version": "0",
+            "x-device-id": self.get_device_id(),
+            "x-device-name": "fnOS-NAS",
+            "x-device-model": "PC"
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        return headers
+
+    def _parse_account_error(self, err_bytes: bytes, status_code: int) -> str:
+        """Extract localized Chinese error message from xbase account error payload."""
+        try:
+            err_data = json.loads(err_bytes.decode("utf-8", errors="ignore"))
+            details = err_data.get("details")
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and item.get("message"):
+                        msg = str(item.get("message")).strip()
+                        if msg:
+                            if "too frequent" in msg.lower():
+                                return "操作过于频繁，请稍后再试"
+                            return msg
+            desc = str(err_data.get("error_description") or err_data.get("error") or "").strip()
+            if desc:
+                lower = desc.lower()
+                if "too frequent" in lower:
+                    return "操作过于频繁，请稍后再试"
+                if "verification_code" in lower or "invalid verification" in lower or "code is invalid" in lower:
+                    return "短信验证码错误或已过期"
+                if "captcha_required" in lower or "captcha_invalid" in lower:
+                    return "触发安全验证，请稍后重试或使用扫码登录"
+                return desc
+        except Exception:
+            pass
+        return f"请求失败 (HTTP {status_code})"
+
+    def _get_captcha_token(self, action: str, meta: Optional[Dict[str, Any]] = None) -> str:
+        """Initialize xbase shield captcha token (/v1/shield/captcha/init)."""
+        url = f"{self.ACCOUNT_BASE}/v1/shield/captcha/init"
+        body = {
+            "client_id": self.CLIENT_ID,
+            "action": action,
+            "device_id": self.get_device_id(),
+            "meta": meta or {}
+        }
+        req = urllib.request.Request(
+            url,
+            headers=self._get_account_headers(),
+            data=json.dumps(body).encode("utf-8")
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            token = data.get("captcha_token") or ""
+            if not token and data.get("url"):
+                raise RuntimeError("当前网络环境触发滑块安全验证，请使用扫码登录或稍后再试")
+            return token
+
+    def send_sms_code(self, phone: str, phone_prefix: str = "+86") -> Dict[str, Any]:
+        """Send SMS verification code for phone login (/v1/auth/verification)."""
+        clean_phone = re.sub(r"\D", "", str(phone or ""))
+        if not re.match(r"^1\d{10}$", clean_phone):
+            return {"status": "failed", "error": "请输入正确的 11 位手机号码"}
+
+        prefix = (phone_prefix or "+86").strip()
+        if not prefix.startswith("+"):
+            prefix = "+" + prefix
+        formatted_phone = f"{prefix} {clean_phone}"
+
+        try:
+            captcha_token = self._get_captcha_token(
+                "POST:/v1/auth/verification",
+                {"phone_number": formatted_phone}
+            )
+            url = f"{self.ACCOUNT_BASE}/v1/auth/verification"
+            headers = self._get_account_headers({"x-captcha-token": captcha_token} if captcha_token else None)
+            body = {
+                "client_id": self.CLIENT_ID,
+                "phone_number": formatted_phone,
+                "target": "ANY",
+                "usage": "SIGN_IN",
+                "selected_channel": "VERIFICATION_PHONE"
+            }
+            req = urllib.request.Request(url, headers=headers, data=json.dumps(body).encode("utf-8"))
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                verification_id = data.get("verification_id", "")
+                if not verification_id:
+                    return {"status": "failed", "error": "未获取到验证码会话 ID，请稍后重试"}
+                return {
+                    "status": "success",
+                    "verification_id": verification_id,
+                    "is_user": bool(data.get("is_user", True))
+                }
+        except urllib.error.HTTPError as e:
+            err_msg = self._parse_account_error(e.read(), e.code)
+            return {"status": "failed", "error": err_msg}
+        except Exception as e:
+            return {"status": "failed", "error": str(e)}
+
+    def login_with_sms_code(
+        self,
+        phone: str,
+        verification_code: str,
+        verification_id: str,
+        is_user: bool = True,
+        phone_prefix: str = "+86"
+    ) -> Dict[str, Any]:
+        """Verify SMS code and sign in or sign up (/v1/auth/verification/verify -> /v1/auth/signin or /v1/auth/signup)."""
+        clean_phone = re.sub(r"\D", "", str(phone or ""))
+        clean_code = re.sub(r"\D", "", str(verification_code or ""))
+        ver_id = str(verification_id or "").strip()
+
+        if not re.match(r"^1\d{10}$", clean_phone):
+            return {"status": "failed", "error": "请输入正确的 11 位手机号码"}
+        if not ver_id:
+            return {"status": "failed", "error": "请先获取短信验证码"}
+        if not clean_code:
+            return {"status": "failed", "error": "请输入短信验证码"}
+
+        prefix = (phone_prefix or "+86").strip()
+        if not prefix.startswith("+"):
+            prefix = "+" + prefix
+        formatted_phone = f"{prefix} {clean_phone}"
+
+        try:
+            # 1. Verify SMS code to obtain verification_token
+            verify_url = f"{self.ACCOUNT_BASE}/v1/auth/verification/verify"
+            verify_body = {
+                "client_id": self.CLIENT_ID,
+                "verification_code": clean_code,
+                "verification_id": ver_id
+            }
+            verify_req = urllib.request.Request(
+                verify_url,
+                headers=self._get_account_headers(),
+                data=json.dumps(verify_body).encode("utf-8")
+            )
+            with urllib.request.urlopen(verify_req, timeout=10) as resp:
+                verify_data = json.loads(resp.read().decode("utf-8"))
+                verification_token = verify_data.get("verification_token", "")
+
+            if not verification_token:
+                return {"status": "failed", "error": "验证码校验失败，请重新获取验证码"}
+
+            # 2. Sign in (existing user) or Sign up (new user)
+            if is_user:
+                captcha_token = self._get_captcha_token(
+                    "POST:/v1/auth/signin",
+                    {"phone_number": formatted_phone}
+                )
+                auth_url = f"{self.ACCOUNT_BASE}/v1/auth/signin"
+                auth_headers = self._get_account_headers({"x-captcha-token": captcha_token} if captcha_token else None)
+                auth_body = {
+                    "client_id": self.CLIENT_ID,
+                    "username": formatted_phone,
+                    "verification_code": clean_code,
+                    "verification_token": verification_token
+                }
+            else:
+                auth_url = f"{self.ACCOUNT_BASE}/v1/auth/signup"
+                auth_headers = self._get_account_headers()
+                auth_body = {
+                    "client_id": self.CLIENT_ID,
+                    "client_secret": self.CLIENT_SECRET,
+                    "phone_number": formatted_phone,
+                    "verification_code": clean_code,
+                    "verification_token": verification_token
+                }
+
+            auth_req = urllib.request.Request(
+                auth_url,
+                headers=auth_headers,
+                data=json.dumps(auth_body).encode("utf-8")
+            )
+            with urllib.request.urlopen(auth_req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.access_token = data.get("access_token", "")
+                if "refresh_token" in data:
+                    self.refresh_token = data.get("refresh_token")
+                self.sub = data.get("sub", "")
+                self.expires_at = time.time() + data.get("expires_in", 7200)
+
+                self.config["access_token"] = self.access_token
+                self.config["refresh_token"] = self.refresh_token
+                self.config["sub"] = self.sub
+                self.config["expires_at"] = self.expires_at
+                self._save_config()
+
+                profile = {}
+                try:
+                    profile = self.get_user_profile()
+                except Exception:
+                    pass
+                return {"status": "success", "user": profile}
+        except urllib.error.HTTPError as e:
+            err_msg = self._parse_account_error(e.read(), e.code)
+            return {"status": "failed", "error": err_msg}
+        except Exception as e:
+            return {"status": "failed", "error": str(e)}
+
     def create_device_authorization(self) -> Dict[str, Any]:
         """RFC 8628 OAuth 2.0 Device Authorization Grant (Official QR Login)."""
         url = f"{self.ACCOUNT_BASE}/v1/auth/device/code"
@@ -687,20 +909,58 @@ class GuangyapanClient:
         return res.get("data", {})
 
     # ================= Cloud Add (Magnet & BT) =================
+    @staticmethod
+    def _extract_btih(url: str) -> str:
+        import re
+        m = re.search(r"urn:btih:([A-Za-z0-9]{32,40})", url or "", re.I)
+        return m.group(1).upper() if m else ""
+
+    def _record_resolved_subfiles(self, url: str, data: Dict[str, Any]) -> bool:
+        bt_info = (data or {}).get("btResInfo") or {}
+        has_subfiles = bool(bt_info.get("subfilesNum") and bt_info.get("subfiles"))
+        if url:
+            self._resolved_subfiles_cache[url.strip()] = has_subfiles
+            ih = self._extract_btih(url)
+            if ih:
+                self._resolved_subfiles_cache[ih] = has_subfiles
+        if bt_info.get("infoHash"):
+            self._resolved_subfiles_cache[str(bt_info["infoHash"]).upper()] = has_subfiles
+        return has_subfiles
+
     def resolve_res(self, url: str) -> Dict[str, Any]:
         """
         Resolve a resource URL (magnet, http/https, etc.) before creating offline task.
         Returns resolved data with btResInfo or urlResInfo.
         """
-        res = self._post("/cloudcollection/v1/resolve_res", {"url": url.strip()})
-        return res.get("data", {})
+        clean_url = (url or "").strip()
+        res = self._post("/cloudcollection/v1/resolve_res", {"url": clean_url})
+        data = res.get("data", {})
+        self._record_resolved_subfiles(clean_url, data)
+        return data
 
     def cloud_add_magnet(self, magnet_url: str, parent_id: str = "", file_indexes: Optional[List[int]] = None, new_name: Optional[str] = None) -> Dict[str, Any]:
         """
         Add a magnet link task to cloud download with optional file selection and custom name.
+        Note: Official Guangyapan backend rejects `fileIndexes` with errCode 112 ("参数错误")
+        when the resource is a single-file magnet or direct URL without `btResInfo.subfiles`.
         """
+        clean_url = (magnet_url or "").strip()
+        if file_indexes is not None:
+            ih = self._extract_btih(clean_url)
+            has_subfiles = self._resolved_subfiles_cache.get(clean_url)
+            if has_subfiles is None and ih:
+                has_subfiles = self._resolved_subfiles_cache.get(ih)
+            if has_subfiles is None:
+                try:
+                    resolved_data = self.resolve_res(clean_url)
+                    has_subfiles = self._record_resolved_subfiles(clean_url, resolved_data)
+                except Exception:
+                    has_subfiles = True
+            if not has_subfiles:
+                file_indexes = None
+
         body = {
-            "url": magnet_url.strip(),
+            "url": clean_url,
             "parentId": parent_id or ""
         }
         if file_indexes is not None:
@@ -729,7 +989,9 @@ class GuangyapanClient:
         req = urllib.request.Request(url, headers=headers, data=data)
         with urllib.request.urlopen(req, timeout=30) as resp:
             res = json.loads(resp.read().decode("utf-8"))
-            return res.get("data", {})
+            res_data = res.get("data", {})
+            self._record_resolved_subfiles("", res_data)
+            return res_data
 
     def cloud_add_torrent(self, torrent_bytes: bytes, filename: str = "task.torrent", parent_id: str = "", file_indexes: Optional[List[int]] = None, new_name: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -741,12 +1003,13 @@ class GuangyapanClient:
         if not info_hash:
             raise RuntimeError(f"Failed to resolve torrent: {resolved}")
         
+        has_subfiles = bool(bt_info.get("subfilesNum") and bt_info.get("subfiles"))
         magnet_url = f"magnet:?xt=urn:btih:{info_hash}"
         body = {
             "url": magnet_url,
             "parentId": parent_id or ""
         }
-        if file_indexes is not None:
+        if file_indexes is not None and has_subfiles:
             body["fileIndexes"] = file_indexes
         if new_name:
             body["newName"] = new_name

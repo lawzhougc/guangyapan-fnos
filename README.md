@@ -104,13 +104,13 @@ guangyapan_fnos/
    python3 build_fpk.py --arch arm
    ```
    脚本将自动校验图标资源、写入目标架构清单（`platform = x86` 或 `platform = arm`）、压缩载荷并输出标准的安装包：
-   - `guangyapan-1.2.6-x86_64.fpk`（Intel / AMD 处理器）
-   - `guangyapan-1.2.6-arm.fpk`（ARM / ARM64 架构，支持 RK3588 / RK3568 / 斐讯 N1 等）
+   - `guangyapan-1.2.7-x86_64.fpk`（Intel / AMD 处理器）
+   - `guangyapan-1.2.7-arm.fpk`（ARM / ARM64 架构，支持 RK3588 / RK3568 / 斐讯 N1 等）
 
 2. **在飞牛私有云 (fnOS) 中安装**：
    - 打开飞牛 NAS 桌面，进入 **应用中心**。
    - 点击右上角或设置中的 **手动安装**。
-   - 选择打包生成的 `guangyapan-1.2.6-x86_64.fpk`（或对应架构包）文件并确认。
+   - 选择打包生成的 `guangyapan-1.2.7-x86_64.fpk`（或对应架构包）文件并确认。
    - 安装完成后，飞牛桌面与应用中心将自动生成光鸭网盘图标，点击即可直接进入 Web 管理端，或直接在浏览器访问 `http://<NAS_IP>:8998`。
 
 ---
@@ -148,6 +148,14 @@ python3 cli.py mkdir "新建文件夹名称"
 ---
 
 ## 📝 更新日志 (Changelog)
+
+### v1.2.7 (2026-11-08)
+- ⚡ **彻底修复单文件磁链/种子提交离线任务报“参数错误 (`errCode: 112`)”**：
+  - 根因对齐官方契约：针对不含多文件子目录（`btResInfo` 无 `subfiles` / `subfilesNum`）的单文件 BT 磁力链接、单文件 `.torrent` 种子及 HTTP 直链，光鸭官方后端不接受 `fileIndexes` 参数（传 `[0]` 会导致云端异步校验失败并报 `errCode: 112` 参数错误）。
+  - 底层客户端自动防护：`GuangyapanClient` 在 `resolve_res` 与 `resolve_torrent` 中自动缓存资源的 `hasSubfiles` 状态；在 `cloud_add_magnet` 与 `cloud_add_torrent` 中若目标资源无 `subfiles`，自动剥离 `fileIndexes` 参数，确保 Web 前端及任何外部自动化调用均能正常创建离线任务。
+  - 前后端协议增强：`/api/cloud-add/resolve` 响应新增 `hasSubfiles` 标识，前端仅在 `hasSubfiles !== false` 时附带 `fileIndexes`。
+- 📜 **云添加日志准确性增强**：`/api/cloud-add/magnet` 严格校验返回结果中的 `data.taskId` 并在日志详情中输出云任务 ID，未返回有效任务 ID 时记录 `WARN` 告警。
+- 🚀 **严格双架构规范打包**：持续精简打包输出为 `guangyapan-1.2.7-x86_64.fpk` 与 `guangyapan-1.2.7-arm.fpk`。
 
 ### v1.2.6 (2026-11-05)
 - 📤 **文件批量多选上传全面支持（NAS 磁盘 & 本机电脑）**：
