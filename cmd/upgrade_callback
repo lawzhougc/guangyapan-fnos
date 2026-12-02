@@ -29,15 +29,17 @@ if [ ! -s "${DATA_DIR}/config.json" ] && [ -s "${DATA_DIR}/config.json.bak" ]; t
     cp -f "${DATA_DIR}/config.json.bak" "${DATA_DIR}/config.json" 2>/dev/null || true
 fi
 
-# 确保配置与运行时权限
-chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
-chmod 777 "$DATA_DIR" 2>/dev/null || true
+# 确保配置与运行时最小权限
+chmod 600 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+chmod 755 "$DATA_DIR" 2>/dev/null || true
 chmod -R 755 /var/apps/guangyapan/cmd "${TARGET_DIR}/ui" 2>/dev/null || true
 chown -R guangyapan:guangyapan /var/apps/guangyapan "$TARGET_DIR" "$DATA_DIR" 2>/dev/null || true
 
-# 自动确保 oss2 依赖就绪
+# 自动确保 oss2 依赖就绪（防并发重复安装）
 if ! python3 -c "import oss2" 2>/dev/null; then
-    nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+    if ! pgrep -f "pip install oss2" >/dev/null 2>&1; then
+        nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+    fi
 fi
 
 exit 0

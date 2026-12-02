@@ -29,7 +29,7 @@ else
 fi
 
 mkdir -p "$DATA_DIR" 2>/dev/null || true
-chmod 777 "$DATA_DIR" 2>/dev/null || true
+chmod 755 "$DATA_DIR" 2>/dev/null || true
 
 # 若 DATA_DIR 中尚无 config.json，优先寻找历史旧版配置迁移，否则基于示例模板初始化
 if [ ! -s "${DATA_DIR}/config.json" ]; then
@@ -46,12 +46,14 @@ if [ ! -s "${DATA_DIR}/config.json" ]; then
     fi
 fi
 
-chmod 666 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
+chmod 600 "${DATA_DIR}/config.json" "${DATA_DIR}/config.json.bak" 2>/dev/null || true
 chmod -R 755 /var/apps/guangyapan/cmd "${TARGET_DIR}/ui" 2>/dev/null || true
 chown -R guangyapan:guangyapan /var/apps/guangyapan "$TARGET_DIR" "$DATA_DIR" 2>/dev/null || true
 
 if ! python3 -c "import oss2" 2>/dev/null; then
-    nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+    if ! pgrep -f "pip install oss2" >/dev/null 2>&1; then
+        nohup /usr/bin/python3 -m pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages >/dev/null 2>&1 &
+    fi
 fi
 
 exit 0

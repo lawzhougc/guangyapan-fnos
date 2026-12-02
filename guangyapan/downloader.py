@@ -7,28 +7,45 @@ import time
 import re
 from typing import Optional, Callable, Dict, Any
 
+_FNOS_VOL_UID_RE = re.compile(r"^/vol\d+/(\d+)(?:/|$)")
+
+
 def fix_permissions(path: str):
-    """Ensure fnOS user and all apps have full read/write access."""
+    """Ensure fnOS user and SMB share group have read/write access without misidentifying folder names as UIDs."""
     try:
-        if os.path.exists(path):
-            try:
-                # If path is inside /vol*/<uid>/..., match the owner uid if numeric
-                parts = path.replace("\\", "/").split("/")
-                for p in parts:
-                    if p.isdigit() and int(p) >= 1000:
-                        uid = int(p)
-                        os.chown(path, uid, uid)
-                        break
-                else:
-                    os.chown(path, 1000, 1001)
-            except Exception:
-                pass
-            try:
-                os.chmod(path, 0o777)
-            except Exception:
-                pass
+        if not path or not os.path.exists(path):
+            return
+        abs_p = os.path.abspath(path).replace("\\", "/")
+        try:
+            uid, gid = None, None
+            m = _FNOS_VOL_UID_RE.match(abs_p)
+            if m:
+                cand_uid = int(m.group(1))
+                if cand_uid >= 1000:
+                    uid = cand_uid
+                    gid = 1001  # Default fnOS 'Users' group
+            parent = os.path.dirname(abs_p)
+            if parent and os.path.exists(parent):
+                p_stat = os.stat(parent)
+                if p_stat.st_uid >= 1000:
+                    uid = p_stat.st_uid
+                    gid = p_stat.st_gid
+                elif uid is not None and p_stat.st_gid >= 100:
+                    gid = p_stat.st_gid
+            if uid is not None and hasattr(os, "chown"):
+                os.chown(path, uid, gid if gid is not None else uid)
+        except Exception:
+            pass
+        try:
+            if os.path.isdir(path):
+                os.chmod(path, 0o775)
+            else:
+                os.chmod(path, 0o664)
+        except Exception:
+            pass
     except Exception:
         pass
+
 
 def format_speed(speed_bytes_sec: float) -> str:
     if speed_bytes_sec <= 0:
@@ -41,6 +58,7 @@ def format_speed(speed_bytes_sec: float) -> str:
         return f"{speed_bytes_sec / 1024:.1f} KB/s"
     return f"{int(speed_bytes_sec)} B/s"
 
+
 def format_size(bytes_val: int) -> str:
     if not bytes_val or bytes_val <= 0:
         return "--"
@@ -52,12 +70,13 @@ def format_size(bytes_val: int) -> str:
         return f"{bytes_val / 1024:.1f} KB"
     return f"{bytes_val} B"
 
+
 def clean_aria2_unit(val: str) -> str:
     """Convert aria2 unit like 72MiB to 72 MB"""
     if not val:
         return ""
-    val = val.replace("iB", "B").replace("ib", "B")
-    return val
+    return val.replace("iB", "B").replace("ib", "B")
+
 
 class FileDownloader:
     def __init__(self, use_aria2: bool = True):
@@ -66,36 +85,65 @@ class FileDownloader:
         self.cancelled_tasks = set()
         self.lock = threading.Lock()
 
+    def is_cancelled(self, task_id: str) -> bool:
+        if not task_id:
+            return False
+        with self.lock:
+            return task_id in self.cancelled_tasks
+
     def cancel_task(self, task_id: str):
+        proc = None
         with self.lock:
             if task_id:
                 self.cancelled_tasks.add(task_id)
-            p = self.active_processes.pop(task_id, None)
-            if p:
+            proc = self.active_processes.pop(task_id, None)
+        if proc:
+            def _terminate_proc(p: subprocess.Popen):
                 try:
                     p.terminate()
+                    try:
+                        p.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
                 except Exception:
                     pass
+            threading.Thread(target=_terminate_proc, args=(proc,), daemon=True).start()
 
     def download(self, url: str, output_path: str, progress_callback: Optional[Callable] = None, task_id: str = "") -> bool:
         if task_id:
             with self.lock:
-                self.cancelled_tasks.discard(task_id)
+                if task_id in self.cancelled_tasks:
+                    self.cancelled_tasks.discard(task_id)
+                    return False
+
         dest_dir = os.path.dirname(output_path)
         if dest_dir:
             os.makedirs(dest_dir, exist_ok=True)
             fix_permissions(dest_dir)
 
-        if self.use_aria2:
-            ok = self._download_aria2(url, output_path, progress_callback, task_id)
-        else:
-            ok = self._download_python(url, output_path, progress_callback, task_id)
+        try:
+            if self.use_aria2:
+                ok = self._download_aria2(url, output_path, progress_callback, task_id)
+            else:
+                ok = self._download_python(url, output_path, progress_callback, task_id)
 
-        if ok and os.path.exists(output_path):
-            fix_permissions(output_path)
-        return ok
+            if ok and os.path.exists(output_path):
+                fix_permissions(output_path)
+            return ok
+        finally:
+            if task_id:
+                with self.lock:
+                    self.cancelled_tasks.discard(task_id)
+
+    def reset_cancelled(self, task_id: str):
+        if task_id:
+            with self.lock:
+                self.cancelled_tasks.discard(task_id)
 
     def _download_aria2(self, url: str, output_path: str, progress_callback: Optional[Callable], task_id: str = "") -> bool:
+        if self.is_cancelled(task_id):
+            return False
+
         dest_dir = os.path.abspath(os.path.dirname(output_path))
         filename = os.path.basename(output_path)
 
@@ -105,6 +153,10 @@ class FileDownloader:
             "--continue=true",
             "--allow-overwrite=true",
             "--auto-file-renaming=false",
+            "--connect-timeout=15",
+            "--timeout=30",
+            "--max-tries=3",
+            "--retry-wait=2",
             "--max-connection-per-server=16",
             "--split=16",
             "--min-split-size=1M",
@@ -120,37 +172,49 @@ class FileDownloader:
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             if task_id:
                 with self.lock:
+                    if task_id in self.cancelled_tasks:
+                        try:
+                            process.terminate()
+                        except Exception:
+                            pass
+                        return False
                     self.active_processes[task_id] = process
 
-            for line in process.stdout:
-                line_str = line.strip()
-                match = pattern.search(line_str)
-                if match and progress_callback:
-                    dl_str = clean_aria2_unit(match.group(1))
-                    tot_str = clean_aria2_unit(match.group(2))
-                    pct = int(match.group(3))
-                    spd = clean_aria2_unit(match.group(4)) + "/s"
-                    eta = match.group(5) or "--"
-                    progress_callback({
-                        "downloaded": dl_str,
-                        "total": tot_str,
-                        "percent": pct,
-                        "speed": spd,
-                        "eta": eta
-                    })
-                elif progress_callback and "%" in line_str:
-                    progress_callback({"raw": line_str})
+            if process.stdout:
+                for line in process.stdout:
+                    if self.is_cancelled(task_id):
+                        break
+                    line_str = line.strip()
+                    match = pattern.search(line_str)
+                    if match and progress_callback:
+                        dl_str = clean_aria2_unit(match.group(1))
+                        tot_str = clean_aria2_unit(match.group(2))
+                        pct = int(match.group(3))
+                        spd = clean_aria2_unit(match.group(4)) + "/s"
+                        eta = match.group(5) or "--"
+                        progress_callback({
+                            "downloaded": dl_str,
+                            "total": tot_str,
+                            "percent": pct,
+                            "speed": spd,
+                            "eta": eta
+                        })
+                    elif progress_callback and "%" in line_str:
+                        progress_callback({"raw": line_str})
 
             process.wait()
             if task_id:
                 with self.lock:
                     self.active_processes.pop(task_id, None)
 
+            if self.is_cancelled(task_id):
+                return False
+
             if process.returncode == 0:
                 return True
             else:
-                print(f"Aria2 process exited with code {process.returncode}")
-                return False
+                print(f"Aria2 process exited with code {process.returncode}, attempting Python stream fallback...")
+                return self._download_python(url, output_path, progress_callback, task_id)
         except Exception as e:
             print("Aria2 download error, falling back to python:", e)
             if task_id:
@@ -161,21 +225,24 @@ class FileDownloader:
             return self._download_python(url, output_path, progress_callback, task_id)
 
     def _download_python(self, url: str, output_path: str, progress_callback: Optional[Callable], task_id: str = "") -> bool:
+        if self.is_cancelled(task_id):
+            return False
+
         req = urllib.request.Request(url, headers={
             "User-Agent": "GuangShanYun/1.0.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         })
         tmp_path = output_path + ".tmp"
         try:
-            with urllib.request.urlopen(req) as resp, open(tmp_path, "wb") as f:
+            with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, "wb") as f:
                 total = int(resp.headers.get("Content-Length", 0))
                 downloaded = 0
-                chunk_size = 512 * 1024 # 512KB chunks
+                chunk_size = 512 * 1024  # 512KB chunks
                 last_time = time.time()
                 last_downloaded = 0
 
                 while True:
-                    if task_id and task_id in self.cancelled_tasks:
-                        return False
+                    if self.is_cancelled(task_id):
+                        raise InterruptedError("下载已取消")
                     chunk = resp.read(chunk_size)
                     if not chunk:
                         break
@@ -187,7 +254,7 @@ class FileDownloader:
                     if progress_callback and (elapsed >= 0.8 or downloaded == total):
                         speed_bps = (downloaded - last_downloaded) / elapsed if elapsed > 0 else 0
                         pct = int((downloaded / total) * 100) if total else 0
-                        
+
                         eta_str = "--"
                         if speed_bps > 0 and total > downloaded:
                             rem_secs = int((total - downloaded) / speed_bps)
@@ -211,8 +278,17 @@ class FileDownloader:
             os.rename(tmp_path, output_path)
             fix_permissions(output_path)
             return True
-        except Exception as e:
+        except InterruptedError:
             if os.path.exists(tmp_path):
-                try: os.remove(tmp_path)
-                except Exception: pass
-            raise e
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            return False
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            raise

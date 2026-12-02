@@ -7,9 +7,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
 from guangyapan.client import resolve_config_path
-from guangyapan.web_server import run_server
+from guangyapan.web_server import run_server, stop_server
+
 
 def handle_sig(sig, frame):
+    stop_server()
     sys.exit(0)
 
 if __name__ == "__main__":

@@ -5,5 +5,23 @@
   "expires_at": 0,
   "download_dir": "",
   "port": 8998,
-  "use_aria2": true
+  "use_aria2": true,
+  "max_concurrent_downloads": 3,
+  "max_concurrent_uploads": 2,
+  "file_page_size": 20,
+  "web_password_hash": "",
+  "web_session_secret": "",
+  "strm_config": {
+    "base_url": "",
+    "output_dir": "",
+    "cloud_parent_id": "",
+    "cloud_folder_path": "全部文件",
+    "download_subtitles": true,
+    "download_metadata": false,
+    "overwrite": true,
+    "clean_orphans": false,
+    "auto_sync_offline": true,
+    "schedule_interval_min": 0,
+    "use_proxy": false
+  }
 }

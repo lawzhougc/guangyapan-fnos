@@ -6,10 +6,45 @@ import glob
 import shutil
 import hashlib
 import uuid
+import threading
 import urllib.request
 import urllib.error
+from collections import OrderedDict
 from typing import Dict, Any, Optional, List, Tuple
-from .hash_utils import calculate_gcid_cid, calculate_file_md5
+from .hash_utils import calculate_gcid_cid, calculate_file_md5, calculate_all_hashes
+
+
+def _atomic_write_json(file_path: str, data: Dict[str, Any], mode: int = 0o600):
+    """Atomically write JSON to disk via same-directory temp file + fsync + os.replace."""
+    abs_path = os.path.abspath(file_path)
+    parent_dir = os.path.dirname(abs_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        try:
+            os.chmod(tmp_path, mode)
+        except Exception:
+            pass
+        os.replace(tmp_path, abs_path)
+        try:
+            os.chmod(abs_path, mode)
+        except Exception:
+            pass
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
 
 def get_config_score(file_path: str) -> int:
     """Helper to check the completeness and validity of a config file."""
@@ -37,6 +72,8 @@ def get_config_score(file_path: str) -> int:
                 score += 25
             else:
                 score += 10
+        if data.get("web_password_hash") and str(data.get("web_password_hash")).strip():
+            score += 10
         if data.get("max_concurrent_downloads"):
             score += 5
         if data.get("file_page_size"):
@@ -45,10 +82,11 @@ def get_config_score(file_path: str) -> int:
     except Exception:
         return -1
 
+
 def resolve_config_path(preferred_path: str = None) -> str:
     """
     Intelligently resolves and protects the persistent config.json path for fnOS.
-    Guarantees user settings (download_dir, strm_config, tokens, concurrency, etc.)
+    Guarantees user settings (download_dir, strm_config, tokens, web_password, etc.)
     are persistently preserved in @appdata and never overwritten during FPK version updates.
     """
     # 1. If an explicit custom absolute path is provided, respect it
@@ -72,7 +110,6 @@ def resolve_config_path(preferred_path: str = None) -> str:
                 break
 
         if not chosen_dir:
-            # Check if any parent /vol*/ exists to create @appdata/guangyapan
             vol_roots = glob.glob("/vol*")
             if vol_roots:
                 chosen_dir = os.path.join(vol_roots[0], "@appdata", "guangyapan").replace("\\", "/")
@@ -84,12 +121,11 @@ def resolve_config_path(preferred_path: str = None) -> str:
 
         target_path = os.path.join(chosen_dir, "config.json").replace("\\", "/")
 
-    # Ensure target directory exists with proper permissions
     target_dir = os.path.dirname(os.path.abspath(target_path))
     try:
         os.makedirs(target_dir, exist_ok=True)
         try:
-            os.chmod(target_dir, 0o777)
+            os.chmod(target_dir, 0o755)
         except Exception:
             pass
     except Exception:
@@ -97,27 +133,20 @@ def resolve_config_path(preferred_path: str = None) -> str:
 
     target_score = get_config_score(target_path)
 
-    # If target already has valid user configuration, ensure backup and return
     if target_score > 0:
         try:
             bak_path = target_path + ".bak"
             shutil.copy2(target_path, bak_path)
             try:
-                os.chmod(target_path, 0o666)
-                os.chmod(bak_path, 0o666)
+                os.chmod(target_path, 0o600)
+                os.chmod(bak_path, 0o600)
             except Exception:
                 pass
         except Exception:
             pass
         return target_path
 
-    # If target_path has score <= 0 (missing or empty template),
-    # search for existing configuration in all known historical and candidate locations to auto-migrate!
-    candidate_files = []
-    # 1. Target's own backup
-    candidate_files.append(target_path + ".bak")
-
-    # 2. Historical locations where earlier versions may have stored configs
+    candidate_files = [target_path + ".bak"]
     candidate_files.extend(glob.glob("/vol*/@appdata/guangyapan/config.json"))
     candidate_files.extend(glob.glob("/vol*/@appdata/guangyapan/config.json.bak"))
     candidate_files.extend(glob.glob("/vol*/@appcenter/guangyapan/config.json"))
@@ -152,24 +181,13 @@ def resolve_config_path(preferred_path: str = None) -> str:
             with open(best_cand, "r", encoding="utf-8") as f_in:
                 cand_data = json.load(f_in)
 
-            with open(target_path, "w", encoding="utf-8") as f_out:
-                json.dump(cand_data, f_out, indent=2, ensure_ascii=False)
-
-            with open(target_path + ".bak", "w", encoding="utf-8") as f_bak:
-                json.dump(cand_data, f_bak, indent=2, ensure_ascii=False)
-
-            try:
-                os.chmod(target_path, 0o666)
-                os.chmod(target_path + ".bak", 0o666)
-            except Exception:
-                pass
-
+            _atomic_write_json(target_path, cand_data, mode=0o600)
+            _atomic_write_json(target_path + ".bak", cand_data, mode=0o600)
             print(f"[Config] 🚀 成功自动迁移并保留用户历史配置: {best_cand} -> {target_path} (评分: {best_score})")
             return target_path
         except Exception as e:
             print(f"[Config] 迁移历史配置异常: {e}")
 
-    # If target_path still does not exist, initialize with clean default template
     if not os.path.exists(target_path):
         clean_default = {
             "access_token": "",
@@ -180,7 +198,10 @@ def resolve_config_path(preferred_path: str = None) -> str:
             "port": 8998,
             "use_aria2": True,
             "max_concurrent_downloads": 3,
+            "max_concurrent_uploads": 2,
             "file_page_size": 20,
+            "web_password_hash": "",
+            "web_session_secret": "",
             "strm_config": {
                 "base_url": "",
                 "output_dir": "",
@@ -196,24 +217,27 @@ def resolve_config_path(preferred_path: str = None) -> str:
             }
         }
         try:
-            with open(target_path, "w", encoding="utf-8") as f:
-                json.dump(clean_default, f, indent=2, ensure_ascii=False)
-            os.chmod(target_path, 0o666)
+            _atomic_write_json(target_path, clean_default, mode=0o600)
         except Exception:
             pass
 
     return target_path
+
 
 class GuangyapanClient:
     API_BASE = "https://api.guangyapan.com"
     ACCOUNT_BASE = "https://account.guangyapan.com"
     CLIENT_ID = "aMe_SVSlkrbQXpUT"
     CLIENT_SECRET = "FNAfp5IFEfCn5MYsIUTewg"
-    
-    # Common headers
+
     USER_AGENT = "GuangShanYun/1.0.0 Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Electron/38.0.0 Safari/537.36"
 
     def __init__(self, config_path: str = None):
+        self._config_lock = threading.RLock()
+        self._auth_lock = threading.RLock()
+        self._cache_lock = threading.Lock()
+        self._resolved_subfiles_cache: "OrderedDict[str, bool]" = OrderedDict()
+
         if not config_path or config_path == "config.json":
             self.config_path = resolve_config_path(config_path)
         else:
@@ -223,81 +247,87 @@ class GuangyapanClient:
         self.refresh_token = self.config.get("refresh_token", "")
         self.sub = self.config.get("sub", "")
         self.expires_at = self.config.get("expires_at", 0)
-        self._resolved_subfiles_cache: Dict[str, bool] = {}
 
     def _load_config(self) -> Dict[str, Any]:
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {}
+        with self._config_lock:
+            for cand in (self.config_path, self.config_path + ".bak"):
+                if os.path.exists(cand):
+                    try:
+                        with open(cand, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict):
+                            return data
+                    except Exception:
+                        pass
+            return {}
 
     def _save_config(self):
-        try:
-            parent_dir = os.path.dirname(os.path.abspath(self.config_path))
-            if parent_dir and not os.path.exists(parent_dir):
-                os.makedirs(parent_dir, exist_ok=True)
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2, ensure_ascii=False)
+        with self._config_lock:
             try:
-                os.chmod(self.config_path, 0o666)
-            except Exception:
-                pass
-            bak_path = self.config_path + ".bak"
-            try:
-                with open(bak_path, "w", encoding="utf-8") as f_bak:
-                    json.dump(self.config, f_bak, indent=2, ensure_ascii=False)
-                os.chmod(bak_path, 0o666)
-            except Exception:
-                pass
-        except Exception as e:
-            print("Failed to save config:", e)
+                _atomic_write_json(self.config_path, self.config, mode=0o600)
+                try:
+                    _atomic_write_json(self.config_path + ".bak", self.config, mode=0o600)
+                except Exception:
+                    pass
+            except Exception as e:
+                print("Failed to save config:", e)
+
+    def update_config(self, updates: Dict[str, Any]):
+        with self._config_lock:
+            self.config.update(updates)
+            self._save_config()
 
     def is_token_expired(self) -> bool:
         if not self.access_token:
             return True
-        # If expires_at is in milliseconds
-        exp = self.expires_at
+        exp = self.expires_at or 0
         if exp > 10000000000:
             exp = exp / 1000.0
-        # Refresh 5 minutes before actual expiry
         return time.time() >= (exp - 300)
 
     def ensure_valid_token(self):
-        if self.is_token_expired() and self.refresh_token:
-            self.refresh_access_token()
+        if not self.is_token_expired() or not self.refresh_token:
+            return
+        with self._auth_lock:
+            if self.is_token_expired() and self.refresh_token:
+                self.refresh_access_token()
 
     def refresh_access_token(self) -> bool:
-        url = f"{self.ACCOUNT_BASE}/v1/auth/token"
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": self.USER_AGENT
-        }
-        body = {
-            "client_id": self.CLIENT_ID,
-            "client_secret": self.CLIENT_SECRET,
-            "grant_type": "refresh_token",
-            "refresh_token": self.refresh_token
-        }
-        req = urllib.request.Request(url, headers=headers, data=json.dumps(body).encode("utf-8"))
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                self.access_token = data.get("access_token", "")
-                if "refresh_token" in data:
-                    self.refresh_token = data.get("refresh_token")
-                self.expires_at = time.time() + data.get("expires_in", 7200)
-                
-                self.config["access_token"] = self.access_token
-                self.config["refresh_token"] = self.refresh_token
-                self.config["expires_at"] = self.expires_at
-                self._save_config()
-                return True
-        except Exception as e:
-            print("Failed to refresh token:", e)
-            return False
+        with self._auth_lock:
+            if not self.refresh_token:
+                return False
+            url = f"{self.ACCOUNT_BASE}/v1/auth/token"
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": self.USER_AGENT
+            }
+            body = {
+                "client_id": self.CLIENT_ID,
+                "client_secret": self.CLIENT_SECRET,
+                "grant_type": "refresh_token",
+                "refresh_token": self.refresh_token
+            }
+            req = urllib.request.Request(url, headers=headers, data=json.dumps(body).encode("utf-8"))
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    new_access = data.get("access_token", "")
+                    if not new_access:
+                        return False
+                    self.access_token = new_access
+                    if data.get("refresh_token"):
+                        self.refresh_token = data.get("refresh_token")
+                    self.expires_at = time.time() + data.get("expires_in", 7200)
+
+                    with self._config_lock:
+                        self.config["access_token"] = self.access_token
+                        self.config["refresh_token"] = self.refresh_token
+                        self.config["expires_at"] = self.expires_at
+                        self._save_config()
+                    return True
+            except Exception as e:
+                print("Failed to refresh token:", e)
+                return False
 
     def _get_headers(self) -> Dict[str, str]:
         self.ensure_valid_token()
@@ -312,6 +342,7 @@ class GuangyapanClient:
 
     def _post(self, path: str, body: Dict[str, Any], retry_auth: bool = True) -> Dict[str, Any]:
         url = f"{self.API_BASE}{path}" if path.startswith("/") else path
+        used_token = self.access_token
         headers = self._get_headers()
         req = urllib.request.Request(url, headers=headers, data=json.dumps(body).encode("utf-8"))
         try:
@@ -320,28 +351,51 @@ class GuangyapanClient:
                 return json.loads(res_bytes)
         except urllib.error.HTTPError as e:
             if e.code == 401 and retry_auth and self.refresh_token:
-                if self.refresh_access_token():
+                with self._auth_lock:
+                    refreshed = (self.access_token != used_token and bool(self.access_token)) or self.refresh_access_token()
+                if refreshed:
                     return self._post(path, body, retry_auth=False)
             err_text = e.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"HTTP {e.code} Error calling {path}: {err_text}")
         except Exception as e:
             raise RuntimeError(f"Error calling {path}: {e}")
 
-    def _get(self, url: str) -> Dict[str, Any]:
+    def _get(self, url: str, retry_auth: bool = True) -> Dict[str, Any]:
+        used_token = self.access_token
         headers = self._get_headers()
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry_auth and self.refresh_token:
+                with self._auth_lock:
+                    refreshed = (self.access_token != used_token and bool(self.access_token)) or self.refresh_access_token()
+                if refreshed:
+                    return self._get(url, retry_auth=False)
+            err_text = e.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {e.code} Error calling {url}: {err_text}")
+
+    @staticmethod
+    def _ensure_api_ok(res: Dict[str, Any], action_desc: str = "API 请求") -> Dict[str, Any]:
+        if not isinstance(res, dict):
+            raise RuntimeError(f"{action_desc}返回格式异常")
+        code = res.get("code")
+        if code not in (0, None):
+            msg = res.get("msg") or f"错误码 {code}"
+            raise RuntimeError(f"{action_desc}失败: {msg} (code={code})")
+        return res
 
     # ================= Auth & User Session =================
     def get_device_id(self) -> str:
         """Get or generate a persistent 32-char device ID for xbase account APIs."""
-        dev_id = (self.config.get("device_id") or "").strip()
-        if not dev_id or len(dev_id) < 16:
-            dev_id = hashlib.md5(str(uuid.uuid4()).encode("utf-8")).hexdigest()
-            self.config["device_id"] = dev_id
-            self._save_config()
-        return dev_id
+        with self._config_lock:
+            dev_id = (self.config.get("device_id") or "").strip()
+            if not dev_id or len(dev_id) < 16:
+                dev_id = hashlib.md5(str(uuid.uuid4()).encode("utf-8")).hexdigest()
+                self.config["device_id"] = dev_id
+                self._save_config()
+            return dev_id
 
     def _get_account_headers(self, extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         """Build standard xbase account headers."""
@@ -459,7 +513,7 @@ class GuangyapanClient:
         is_user: bool = True,
         phone_prefix: str = "+86"
     ) -> Dict[str, Any]:
-        """Verify SMS code and sign in or sign up (/v1/auth/verification/verify -> /v1/auth/signin or /v1/auth/signup)."""
+        """Verify SMS code and sign in or sign up."""
         clean_phone = re.sub(r"\D", "", str(phone or ""))
         clean_code = re.sub(r"\D", "", str(verification_code or ""))
         ver_id = str(verification_id or "").strip()
@@ -477,7 +531,6 @@ class GuangyapanClient:
         formatted_phone = f"{prefix} {clean_phone}"
 
         try:
-            # 1. Verify SMS code to obtain verification_token
             verify_url = f"{self.ACCOUNT_BASE}/v1/auth/verification/verify"
             verify_body = {
                 "client_id": self.CLIENT_ID,
@@ -496,7 +549,6 @@ class GuangyapanClient:
             if not verification_token:
                 return {"status": "failed", "error": "验证码校验失败，请重新获取验证码"}
 
-            # 2. Sign in (existing user) or Sign up (new user)
             if is_user:
                 captcha_token = self._get_captcha_token(
                     "POST:/v1/auth/signin",
@@ -528,17 +580,18 @@ class GuangyapanClient:
             )
             with urllib.request.urlopen(auth_req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                self.access_token = data.get("access_token", "")
-                if "refresh_token" in data:
-                    self.refresh_token = data.get("refresh_token")
-                self.sub = data.get("sub", "")
-                self.expires_at = time.time() + data.get("expires_in", 7200)
+                with self._auth_lock, self._config_lock:
+                    self.access_token = data.get("access_token", "")
+                    if "refresh_token" in data:
+                        self.refresh_token = data.get("refresh_token")
+                    self.sub = data.get("sub", "")
+                    self.expires_at = time.time() + data.get("expires_in", 7200)
 
-                self.config["access_token"] = self.access_token
-                self.config["refresh_token"] = self.refresh_token
-                self.config["sub"] = self.sub
-                self.config["expires_at"] = self.expires_at
-                self._save_config()
+                    self.config["access_token"] = self.access_token
+                    self.config["refresh_token"] = self.refresh_token
+                    self.config["sub"] = self.sub
+                    self.config["expires_at"] = self.expires_at
+                    self._save_config()
 
                 profile = {}
                 try:
@@ -559,9 +612,7 @@ class GuangyapanClient:
             "Content-Type": "application/json",
             "User-Agent": self.USER_AGENT
         }
-        body = {
-            "client_id": self.CLIENT_ID
-        }
+        body = {"client_id": self.CLIENT_ID}
         req = urllib.request.Request(url, headers=headers, data=json.dumps(body).encode("utf-8"))
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -591,17 +642,18 @@ class GuangyapanClient:
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                self.access_token = data.get("access_token", "")
-                if "refresh_token" in data:
-                    self.refresh_token = data.get("refresh_token")
-                self.sub = data.get("sub", "")
-                self.expires_at = time.time() + data.get("expires_in", 7200)
+                with self._auth_lock, self._config_lock:
+                    self.access_token = data.get("access_token", "")
+                    if "refresh_token" in data:
+                        self.refresh_token = data.get("refresh_token")
+                    self.sub = data.get("sub", "")
+                    self.expires_at = time.time() + data.get("expires_in", 7200)
 
-                self.config["access_token"] = self.access_token
-                self.config["refresh_token"] = self.refresh_token
-                self.config["sub"] = self.sub
-                self.config["expires_at"] = self.expires_at
-                self._save_config()
+                    self.config["access_token"] = self.access_token
+                    self.config["refresh_token"] = self.refresh_token
+                    self.config["sub"] = self.sub
+                    self.config["expires_at"] = self.expires_at
+                    self._save_config()
 
                 profile = {}
                 try:
@@ -630,30 +682,37 @@ class GuangyapanClient:
 
     def login_with_tokens(self, access_token: str, refresh_token: str = "") -> Dict[str, Any]:
         """Direct login via Access Token and Refresh Token."""
-        self.access_token = access_token.strip()
-        self.refresh_token = refresh_token.strip()
-        self.expires_at = time.time() + 7200
-        self.config["access_token"] = self.access_token
-        self.config["refresh_token"] = self.refresh_token
-        self.config["expires_at"] = self.expires_at
-        self._save_config()
-        try:
-            profile = self.get_user_profile()
-            return {"status": "success", "user": profile}
-        except Exception as e:
-            return {"status": "failed", "error": f"Token 验证失败: {e}"}
+        with self._auth_lock, self._config_lock:
+            old_state = (self.access_token, self.refresh_token, self.expires_at)
+            self.access_token = access_token.strip()
+            self.refresh_token = refresh_token.strip()
+            self.expires_at = time.time() + 7200
+            try:
+                profile = self._get(f"{self.ACCOUNT_BASE}/v1/user/me")
+                if not isinstance(profile, dict) or not (profile.get("name") or profile.get("nickname") or profile.get("sub")):
+                    raise RuntimeError("未能获取有效账号信息")
+                profile["is_logged_in"] = True
+                self.config["access_token"] = self.access_token
+                self.config["refresh_token"] = self.refresh_token
+                self.config["expires_at"] = self.expires_at
+                self._save_config()
+                return {"status": "success", "user": profile}
+            except Exception as e:
+                self.access_token, self.refresh_token, self.expires_at = old_state
+                return {"status": "failed", "error": f"Token 验证失败: {e}"}
 
     def logout(self) -> bool:
         """Sign out and clear session credentials."""
-        self.access_token = ""
-        self.refresh_token = ""
-        self.sub = ""
-        self.expires_at = 0
-        self.config["access_token"] = ""
-        self.config["refresh_token"] = ""
-        self.config["sub"] = ""
-        self.config["expires_at"] = 0
-        self._save_config()
+        with self._auth_lock, self._config_lock:
+            self.access_token = ""
+            self.refresh_token = ""
+            self.sub = ""
+            self.expires_at = 0
+            self.config["access_token"] = ""
+            self.config["refresh_token"] = ""
+            self.config["sub"] = ""
+            self.config["expires_at"] = 0
+            self._save_config()
         return True
 
     # ================= User Information =================
@@ -693,16 +752,18 @@ class GuangyapanClient:
             "sortType": sort_type
         }
         res = self._post("/userres/v1/file/get_file_list", body)
-        return res.get("data", {})
+        self._ensure_api_ok(res, "读取网盘目录")
+        return res.get("data") or {}
 
-    def list_all_files(self, parent_id: str = "", page_size: int = 100, order_by: int = 3, sort_type: int = 1) -> List[Dict[str, Any]]:
+    def list_all_files(self, parent_id: str = "", page_size: int = 100, order_by: int = 3, sort_type: int = 1, max_pages: int = 500) -> List[Dict[str, Any]]:
         """
         Fetch all files and folders in parent_id across pages, with deduplication guard.
+        Raises RuntimeError if an underlying API call fails so callers (e.g. STRM orphan cleanup)
+        never mistake a transient failure for an empty folder.
         """
         all_items: List[Dict[str, Any]] = []
         seen_ids = set()
         page = 0
-        max_pages = 100
         while page < max_pages:
             data = self.list_files(parent_id=parent_id, page=page, page_size=page_size, order_by=order_by, sort_type=sort_type)
             items = data.get("list") or []
@@ -773,17 +834,14 @@ class GuangyapanClient:
             if folder_name in existing_folders:
                 return existing_folders[folder_name]
         else:
-            # Check existing cloud directory
             subfolders, _ = self.list_folder_children_map(parent_id=parent_id)
             if folder_name in subfolders:
                 return subfolders[folder_name]
 
-        # Not found, create it
         res = self.create_folder(folder_name, parent_id=parent_id)
         data = res.get("data")
         new_fid = data.get("fileId") if isinstance(data, dict) else (data if isinstance(data, str) else None)
         if not new_fid or res.get("code") != 0:
-            # Re-list to check if already exists or created concurrently
             time.sleep(0.3)
             subfolders_retry, _ = self.list_folder_children_map(parent_id=parent_id)
             if folder_name in subfolders_retry:
@@ -797,11 +855,7 @@ class GuangyapanClient:
         return new_fid
 
     def delete_file(self, file_id: str) -> Dict[str, Any]:
-        """
-        Delete file(s) or folder(s).
-        Guangyapan official endpoint: /userres/v1/file/delete_file with body {"fileIds": [file_id]}.
-        Returns an asynchronous task (taskId). We poll /userres/v1/get_task_status until completed.
-        """
+        """Delete file(s) or folder(s) and poll asynchronous task completion."""
         file_ids = [file_id] if isinstance(file_id, str) else list(file_id)
         res = self._post("/userres/v1/file/delete_file", {"fileIds": file_ids})
         if res.get("code") != 0 and res.get("code") is not None:
@@ -809,7 +863,6 @@ class GuangyapanClient:
 
         task_id = (res.get("data") or {}).get("taskId")
         if task_id:
-            import time
             for _ in range(16):
                 time.sleep(0.5)
                 try:
@@ -834,11 +887,6 @@ class GuangyapanClient:
 
     # ================= Recycle Bin (Trash) =================
     def get_trash_list(self, page: int = 0, page_size: int = 100, order_by: int = 12, sort_type: int = 1) -> Dict[str, Any]:
-        """
-        Get recycle bin (trash) file list.
-        Official endpoint: POST /userres/v1/file/get_file_list with dirType=4.
-        Returns: { total: int, list: [...] }
-        """
         payload = {
             "dirType": 4,
             "page": page,
@@ -847,18 +895,15 @@ class GuangyapanClient:
             "sortType": sort_type
         }
         res = self._post("/userres/v1/file/get_file_list", payload)
+        self._ensure_api_ok(res, "读取回收站")
         return res.get("data") or {}
 
     def restore_trash_files(self, file_ids) -> Dict[str, Any]:
-        """
-        Restore file(s) from recycle bin.
-        Official endpoint: POST /userres/v1/file/recycle_file with {"fileIds": [...]}
-        """
         ids = [file_ids] if isinstance(file_ids, str) else list(file_ids)
         res = self._post("/userres/v1/file/recycle_file", {"fileIds": ids})
+        self._ensure_api_ok(res, "还原回收站文件")
         task_id = (res.get("data") or {}).get("taskId")
         if task_id:
-            import time
             for _ in range(16):
                 time.sleep(0.5)
                 try:
@@ -872,21 +917,13 @@ class GuangyapanClient:
         return res
 
     def delete_trash_files(self, file_ids) -> Dict[str, Any]:
-        """
-        Permanently delete file(s) from recycle bin.
-        Official endpoint: POST /userres/v1/file/delete_file with {"fileIds": [...]}
-        """
         return self.delete_file(file_ids)
 
     def clear_recycle_bin(self) -> Dict[str, Any]:
-        """
-        Clear / empty entire recycle bin.
-        Official endpoint: POST /userres/v1/file/clear_recycle_bin
-        """
         res = self._post("/userres/v1/file/clear_recycle_bin", {})
+        self._ensure_api_ok(res, "清空回收站")
         task_id = (res.get("data") or {}).get("taskId")
         if task_id:
-            import time
             for _ in range(20):
                 time.sleep(0.5)
                 try:
@@ -901,55 +938,58 @@ class GuangyapanClient:
 
     # ================= Download =================
     def get_download_url(self, file_id: str) -> Dict[str, Any]:
-        """
-        Get direct CDN signed download URL.
-        Returns: { signedURL, urlDuration, requestId }
-        """
         res = self._post("/userres/v1/get_res_download_url", {"fileId": file_id})
-        return res.get("data", {})
+        self._ensure_api_ok(res, "获取下载直链")
+        return res.get("data") or {}
 
     # ================= Cloud Add (Magnet & BT) =================
     @staticmethod
     def _extract_btih(url: str) -> str:
-        import re
         m = re.search(r"urn:btih:([A-Za-z0-9]{32,40})", url or "", re.I)
         return m.group(1).upper() if m else ""
+
+    def _put_subfiles_cache(self, key: str, val: bool):
+        if not key:
+            return
+        with self._cache_lock:
+            self._resolved_subfiles_cache[key] = val
+            self._resolved_subfiles_cache.move_to_end(key)
+            while len(self._resolved_subfiles_cache) > 512:
+                self._resolved_subfiles_cache.popitem(last=False)
+
+    def _get_subfiles_cache(self, key: str) -> Optional[bool]:
+        if not key:
+            return None
+        with self._cache_lock:
+            return self._resolved_subfiles_cache.get(key)
 
     def _record_resolved_subfiles(self, url: str, data: Dict[str, Any]) -> bool:
         bt_info = (data or {}).get("btResInfo") or {}
         has_subfiles = bool(bt_info.get("subfilesNum") and bt_info.get("subfiles"))
         if url:
-            self._resolved_subfiles_cache[url.strip()] = has_subfiles
+            self._put_subfiles_cache(url.strip(), has_subfiles)
             ih = self._extract_btih(url)
             if ih:
-                self._resolved_subfiles_cache[ih] = has_subfiles
+                self._put_subfiles_cache(ih, has_subfiles)
         if bt_info.get("infoHash"):
-            self._resolved_subfiles_cache[str(bt_info["infoHash"]).upper()] = has_subfiles
+            self._put_subfiles_cache(str(bt_info["infoHash"]).upper(), has_subfiles)
         return has_subfiles
 
     def resolve_res(self, url: str) -> Dict[str, Any]:
-        """
-        Resolve a resource URL (magnet, http/https, etc.) before creating offline task.
-        Returns resolved data with btResInfo or urlResInfo.
-        """
         clean_url = (url or "").strip()
         res = self._post("/cloudcollection/v1/resolve_res", {"url": clean_url})
-        data = res.get("data", {})
+        self._ensure_api_ok(res, "解析离线链接")
+        data = res.get("data") or {}
         self._record_resolved_subfiles(clean_url, data)
         return data
 
     def cloud_add_magnet(self, magnet_url: str, parent_id: str = "", file_indexes: Optional[List[int]] = None, new_name: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Add a magnet link task to cloud download with optional file selection and custom name.
-        Note: Official Guangyapan backend rejects `fileIndexes` with errCode 112 ("参数错误")
-        when the resource is a single-file magnet or direct URL without `btResInfo.subfiles`.
-        """
         clean_url = (magnet_url or "").strip()
         if file_indexes is not None:
             ih = self._extract_btih(clean_url)
-            has_subfiles = self._resolved_subfiles_cache.get(clean_url)
+            has_subfiles = self._get_subfiles_cache(clean_url)
             if has_subfiles is None and ih:
-                has_subfiles = self._resolved_subfiles_cache.get(ih)
+                has_subfiles = self._get_subfiles_cache(ih)
             if has_subfiles is None:
                 try:
                     resolved_data = self.resolve_res(clean_url)
@@ -967,42 +1007,47 @@ class GuangyapanClient:
             body["fileIndexes"] = file_indexes
         if new_name:
             body["newName"] = new_name
-        res = self._post("/cloudcollection/v1/create_task", body)
-        return res
+        return self._post("/cloudcollection/v1/create_task", body)
 
-    def resolve_torrent(self, torrent_bytes: bytes, filename: str = "task.torrent") -> Dict[str, Any]:
-        """
-        Resolve a .torrent file before adding.
-        Returns btResInfo with infoHash, file list, title, etc.
-        """
-        boundary = "----WebKitFormBoundaryGuangyaFnOS" + str(int(time.time()))
+    def resolve_torrent(self, torrent_bytes: bytes, filename: str = "task.torrent", retry_auth: bool = True) -> Dict[str, Any]:
+        safe_fn = re.sub(r'["\r\n\\]', "_", filename or "task.torrent")
+        boundary = "----WebKitFormBoundaryGuangyaFnOS" + uuid.uuid4().hex[:12]
+        used_token = self.access_token
         headers = self._get_headers()
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
-        
-        body_parts = []
-        body_parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"torrent\"; filename=\"{filename}\"\r\nContent-Type: application/x-bittorrent\r\n\r\n".encode("utf-8"))
-        body_parts.append(torrent_bytes)
-        body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+        body_parts = [
+            f'--{boundary}\r\nContent-Disposition: form-data; name="torrent"; filename="{safe_fn}"\r\nContent-Type: application/x-bittorrent\r\n\r\n'.encode("utf-8"),
+            torrent_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8")
+        ]
         data = b"".join(body_parts)
 
         url = f"{self.API_BASE}/cloudcollection/v1/resolve_torrent"
         req = urllib.request.Request(url, headers=headers, data=data)
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            res_data = res.get("data", {})
-            self._record_resolved_subfiles("", res_data)
-            return res_data
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                self._ensure_api_ok(res, "解析种子文件")
+                res_data = res.get("data") or {}
+                self._record_resolved_subfiles("", res_data)
+                return res_data
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry_auth and self.refresh_token:
+                with self._auth_lock:
+                    refreshed = (self.access_token != used_token and bool(self.access_token)) or self.refresh_access_token()
+                if refreshed:
+                    return self.resolve_torrent(torrent_bytes, filename=safe_fn, retry_auth=False)
+            err_text = e.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {e.code} Error resolving torrent: {err_text}")
 
     def cloud_add_torrent(self, torrent_bytes: bytes, filename: str = "task.torrent", parent_id: str = "", file_indexes: Optional[List[int]] = None, new_name: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Upload .torrent file, resolve infoHash, and create cloud download task.
-        """
         resolved = self.resolve_torrent(torrent_bytes, filename)
         bt_info = resolved.get("btResInfo", {})
         info_hash = bt_info.get("infoHash")
         if not info_hash:
             raise RuntimeError(f"Failed to resolve torrent: {resolved}")
-        
+
         has_subfiles = bool(bt_info.get("subfilesNum") and bt_info.get("subfiles"))
         magnet_url = f"magnet:?xt=urn:btih:{info_hash}"
         body = {
@@ -1019,62 +1064,69 @@ class GuangyapanClient:
         return self._post("/cloudcollection/v1/create_task", body)
 
     def list_cloud_tasks(self, page: int = 0, page_size: int = 20, type_filter: int = 0) -> Dict[str, Any]:
-        """
-        Query cloud collection offline download tasks.
-        """
         body = {
             "page": page,
             "pageSize": page_size,
             "type": type_filter
         }
         res = self._post("/cloudcollection/v1/list_task", body)
-        return res.get("data", {})
+        self._ensure_api_ok(res, "读取云端离线任务")
+        return res.get("data") or {}
 
     def delete_cloud_task(self, task_id: str, delete_file: bool = False) -> Dict[str, Any]:
-        """
-        Delete cloud offline download task with support for deleting cloud file.
-        """
         return self._post("/cloudcollection/v2/delete_task", {
             "taskIds": [task_id],
             "deleteFile": bool(delete_file)
         })
 
     def retry_cloud_task(self, task_id: str) -> Dict[str, Any]:
-        """
-        Retry / resume a cloud offline download task.
-        """
         return self._post("/cloudcollection/v2/retry_task", {
             "taskIds": [task_id]
         })
 
     def pause_cloud_task(self, task_id: str) -> Dict[str, Any]:
-        """
-        Attempt to pause a cloud offline download task.
-        """
         return self._post("/cloudcollection/v2/pause_task", {
             "taskIds": [task_id]
         })
 
     # ================= Upload (Instant & Object Storage) =================
-    def upload_file(self, file_path: str, parent_id: str = "", custom_name: Optional[str] = None, progress_callback=None) -> Dict[str, Any]:
+    def upload_file(
+        self,
+        file_path: str,
+        parent_id: str = "",
+        custom_name: Optional[str] = None,
+        progress_callback=None,
+        cancel_event=None
+    ) -> Dict[str, Any]:
         """
-        Upload file to Guangyapan:
-        1. Calculate GCID & CID (Xunlei block SHA-1 algorithm) and MD5
+        Upload file to Guangyapan with single-pass hashing and instant cancellation:
+        1. Single-pass calculate MD5 + GCID + CID
         2. Request upload token (/userres/v2/get_res_center_token with capacity: 30)
         3. Attempt flash upload (秒传)
-        4. If not hit, upload directly via Aliyun OSS2 SDK or HTTP PUT
+        4. If not hit, upload directly via Aliyun OSS2 SDK
         5. Poll task completion until fileId is returned
         """
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("上传任务已取消")
 
         file_name = custom_name or os.path.basename(file_path)
-        file_size = os.path.getsize(file_path)
-        file_md5 = calculate_file_md5(file_path)
-        hashes = calculate_gcid_cid(file_path)
+
+        def _hash_prog(done_b: int, total_b: int):
+            if progress_callback and total_b > 0:
+                pct = int((done_b / total_b) * 15)
+                progress_callback({"stage": "hashing", "percent": pct, "file": file_name, "hashed": done_b, "total": total_b})
+
+        hashes = calculate_all_hashes(file_path, cancel_event=cancel_event, progress_callback=_hash_prog)
+        file_size = hashes["fileSize"]
+        file_md5 = hashes["md5"]
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("上传任务已取消")
 
         if progress_callback:
-            progress_callback({"stage": "hash_ready", "percent": 0, "file": file_name})
+            progress_callback({"stage": "hash_ready", "percent": 15, "file": file_name})
 
         # 1. Get upload token (capacity 30 = 2|4|8|16)
         token_body = {
@@ -1087,16 +1139,20 @@ class GuangyapanClient:
             }
         }
         token_res = self._post("/userres/v2/get_res_center_token", token_body)
-        token_data = token_res.get("data", {})
-        task_id = token_data.get("taskId")
-        if not task_id:
-            raise RuntimeError(f"Failed to get upload token: {token_res}")
+        token_data = token_res.get("data") or {}
 
         # If instant upload code 156 returned directly
         if token_res.get("code") == 156:
             if progress_callback:
                 progress_callback({"stage": "completed", "percent": 100, "file": file_name, "instant": True})
             return {"fileId": token_data.get("fileId"), "instant": True}
+
+        task_id = token_data.get("taskId")
+        if not task_id:
+            raise RuntimeError(f"Failed to get upload token: {token_res}")
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("上传任务已取消")
 
         # 2. Check Flash Upload (秒传)
         flash_body = {
@@ -1105,12 +1161,14 @@ class GuangyapanClient:
             "cid": hashes["cid"]
         }
         flash_res = self._post("/userres/v1/check_can_flash_upload", flash_body)
-        flash_data = flash_res.get("data", {})
+        flash_data = flash_res.get("data") or {}
         if flash_data.get("canFlashUpload"):
             if progress_callback:
                 progress_callback({"stage": "completed", "percent": 100, "file": file_name, "instant": True})
-            # Poll completion
-            return self._poll_uploaded_file(task_id, file_size)
+            return self._poll_uploaded_file(task_id, file_size, cancel_event=cancel_event)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("上传任务已取消")
 
         # 3. Direct Upload via OSS (Provider 1 = Aliyun OSS)
         provider = token_data.get("provider")
@@ -1123,6 +1181,8 @@ class GuangyapanClient:
                 bucket = oss2.Bucket(auth, endpoint, token_data["bucketName"], is_cname=True)
 
                 def oss_progress(consumed_bytes, total_bytes):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("上传任务已取消")
                     if progress_callback and total_bytes:
                         pct = int((consumed_bytes / total_bytes) * 100)
                         progress_callback({"stage": "uploading", "percent": pct, "file": file_name, "uploaded": consumed_bytes, "total": total_bytes})
@@ -1130,7 +1190,11 @@ class GuangyapanClient:
                 if file_size > 50 * 1024 * 1024:
                     try:
                         oss2.resumable_upload(bucket, token_data["objectPath"], file_path, progress_callback=oss_progress, num_threads=2)
+                    except InterruptedError:
+                        raise
                     except Exception:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("上传任务已取消")
                         with open(file_path, "rb") as f:
                             bucket.put_object(token_data["objectPath"], f, progress_callback=oss_progress)
                 else:
@@ -1138,7 +1202,6 @@ class GuangyapanClient:
                         bucket.put_object(token_data["objectPath"], f, progress_callback=oss_progress)
 
             except ImportError:
-                # Fallback error when oss2 is missing
                 raise RuntimeError("检测到未安装阿里云 OSS SDK (oss2)。非秒传文件需要物理上传至对象存储，请在 NAS 终端执行: pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple --break-system-packages")
         else:
             raise NotImplementedError(f"Unsupported storage provider: {provider}")
@@ -1147,16 +1210,18 @@ class GuangyapanClient:
         if progress_callback:
             progress_callback({"stage": "verifying", "percent": 99, "file": file_name})
 
-        return self._poll_uploaded_file(task_id, file_size)
+        return self._poll_uploaded_file(task_id, file_size, cancel_event=cancel_event)
 
-    def _poll_uploaded_file(self, task_id: str, uploaded_size: int, max_attempts: int = 30) -> Dict[str, Any]:
-        for attempt in range(max_attempts):
+    def _poll_uploaded_file(self, task_id: str, uploaded_size: int, max_attempts: int = 30, cancel_event=None) -> Dict[str, Any]:
+        for _ in range(max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("上传任务已取消")
             time.sleep(1)
             res = self._post("/userres/v1/file/get_info_by_task_id", {"taskId": task_id})
             data = res.get("data")
             if data and data.get("fileId"):
                 return data
-            if res.get("code") == 147: # Still processing/validating
+            if res.get("code") == 147:
                 continue
             if res.get("code") and res.get("code") != 0:
                 raise RuntimeError(f"Upload verification failed with code {res.get('code')}: {res.get('msg')}")

@@ -1,4 +1,8 @@
 import os
+import sys
+import hmac
+import hashlib
+import secrets
 import shutil
 import json
 import time
@@ -9,13 +13,15 @@ import threading
 import uuid
 import urllib.parse
 import urllib.request
+from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from .client import GuangyapanClient
 from .downloader import FileDownloader, fix_permissions, format_size, format_speed
 
-APP_VERSION = "1.2.7"
+APP_VERSION = "1.2.8"
 GITHUB_REPO_URL = "https://github.com/lawzhougc/guangyapan-fnos"
 _VERSION_CACHE = {"last_check": 0, "data": None}
+_VERSION_CACHE_LOCK = threading.Lock()
 
 STRM_VIDEO_EXTS = {
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "ts", "m2ts",
@@ -192,6 +198,19 @@ class AppLogger:
             if len(self.logs) > self.max_in_memory:
                 del self.logs[:len(self.logs) - self.max_in_memory]
 
+            if self.log_file:
+                try:
+                    line = f"[{time_str}] [{lvl:<7}] [{cat:<8}] {msg}\n"
+                    if det:
+                        line += f"    详情: {det}\n"
+                    with open(self.log_file, "a", encoding="utf-8") as f:
+                        f.write(line)
+                    if os.path.exists(self.log_file) and os.path.getsize(self.log_file) > self.max_file_bytes:
+                        bak = self.log_file + ".1"
+                        os.replace(self.log_file, bak)
+                except Exception:
+                    pass
+
         try:
             print(f"[{time_str}] [{lvl:<7}] [{cat:<8}] {msg}")
         except Exception:
@@ -199,24 +218,6 @@ class AppLogger:
                 enc = sys.stdout.encoding or "utf-8"
                 safe_msg = msg.encode(enc, errors="replace").decode(enc)
                 print(f"[{time_str}] [{lvl:<7}] [{cat:<8}] {safe_msg}")
-            except Exception:
-                pass
-
-        if self.log_file:
-            try:
-                line = f"[{time_str}] [{lvl:<7}] [{cat:<8}] {msg}\n"
-                if det:
-                    line += f"    详情: {det}\n"
-                with open(self.log_file, "a", encoding="utf-8") as f:
-                    f.write(line)
-                if os.path.exists(self.log_file) and os.path.getsize(self.log_file) > self.max_file_bytes:
-                    bak = self.log_file + ".1"
-                    if os.path.exists(bak):
-                        try:
-                            os.remove(bak)
-                        except Exception:
-                            pass
-                    os.rename(self.log_file, bak)
             except Exception:
                 pass
 
@@ -309,11 +310,18 @@ class GuangyapanApp:
         self.download_queue_lock = threading.Lock()
         self._task_seq = 0
 
-        # Upload tasks state
+        # Upload tasks state & concurrency limiter
         self.upload_tasks = {}
         self.upload_lock = threading.Lock()
         self.folder_upload_tasks = {}
         self.folder_upload_lock = threading.Lock()
+        saved_up_concurrency = self.client.config.get("max_concurrent_uploads", 2)
+        try:
+            self.max_concurrent_uploads = max(1, min(8, int(saved_up_concurrency or 2)))
+        except Exception:
+            self.max_concurrent_uploads = 2
+        self._upload_semaphore = threading.Semaphore(self.max_concurrent_uploads)
+
         saved_concurrency = self.client.config.get("max_concurrent_downloads", 3)
         try:
             self.max_concurrent_downloads = max(1, min(16, int(saved_concurrency or 3)))
@@ -334,6 +342,19 @@ class GuangyapanApp:
             fix_permissions(self.download_dir)
         except Exception:
             pass
+
+        # Clean up any orphaned .upload_tmp_* files from previous interrupted sessions
+        self._cleanup_stale_upload_temps()
+
+        # ================= Web Access Password & Session Lock =================
+        self._web_auth_lock = threading.Lock()
+        self.web_password_hash = str(self.client.config.get("web_password_hash") or "").strip()
+        self.web_session_secret = str(self.client.config.get("web_session_secret") or "").strip()
+        if not self.web_session_secret or len(self.web_session_secret) < 32:
+            self.web_session_secret = secrets.token_hex(32)
+            self.client.update_config({"web_session_secret": self.web_session_secret})
+        self._web_auth_failures = {}  # ip -> [timestamps]
+        self._revoked_session_nonces = set()
 
         # ================= STRM Media Library & 302 Gateway State =================
         saved_strm = self.client.config.get("strm_config", {}) or {}
@@ -387,7 +408,155 @@ class GuangyapanApp:
         }
         self._seen_completed_offline_ids = None  # None until first baseline scan
         self._last_scheduled_sync_ts = time.time()
+        self._last_offline_poll_ts = 0.0
+        self._recent_offline_submit_ts = 0.0
         threading.Thread(target=self._strm_background_scheduler, daemon=True).start()
+
+    def _cleanup_stale_upload_temps(self):
+        now = time.time()
+        for d in {self.download_dir, "/tmp"}:
+            if not d or not os.path.isdir(d):
+                continue
+            try:
+                with os.scandir(d) as it:
+                    for entry in it:
+                        if entry.name.startswith(".upload_tmp_") and entry.is_file(follow_symlinks=False):
+                            try:
+                                if now - entry.stat().st_mtime > 60:
+                                    os.remove(entry.path)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+    # ================= Web Access Password Methods =================
+    def is_web_password_enabled(self) -> bool:
+        return bool(self.web_password_hash)
+
+    @staticmethod
+    def _hash_web_password(password: str) -> str:
+        salt = secrets.token_hex(16)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), 120000).hex()
+        return f"pbkdf2_sha256${salt}${dk}"
+
+    def _verify_web_password(self, password: str) -> bool:
+        stored = self.web_password_hash
+        if not stored:
+            return True
+        try:
+            parts = stored.split("$")
+            if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+                return False
+            salt_hex, expected_hex = parts[1], parts[2]
+            actual_hex = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 120000).hex()
+            return hmac.compare_digest(actual_hex, expected_hex)
+        except Exception:
+            return False
+
+    def issue_web_session_token(self, ttl_sec: int = 30 * 86400) -> str:
+        exp = int(time.time()) + ttl_sec
+        nonce = secrets.token_hex(12)
+        pwd_tag = self.web_password_hash[-16:] if self.web_password_hash else "open"
+        payload = f"{exp}.{nonce}.{pwd_tag}"
+        sig = hmac.new(self.web_session_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{exp}.{nonce}.{sig}"
+
+    def verify_web_session_token(self, token: str) -> bool:
+        if not self.is_web_password_enabled():
+            return True
+        if not token or not isinstance(token, str):
+            return False
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return False
+        exp_str, nonce, sig = parts
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            return False
+        if time.time() >= exp:
+            return False
+        with self._web_auth_lock:
+            if nonce in self._revoked_session_nonces:
+                return False
+        pwd_tag = self.web_password_hash[-16:] if self.web_password_hash else "open"
+        payload = f"{exp}.{nonce}.{pwd_tag}"
+        expected_sig = hmac.new(self.web_session_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected_sig)
+
+    def revoke_web_session_token(self, token: str):
+        if not token or not isinstance(token, str):
+            return
+        parts = token.strip().split(".")
+        if len(parts) == 3:
+            with self._web_auth_lock:
+                if len(self._revoked_session_nonces) > 2048:
+                    self._revoked_session_nonces.clear()
+                self._revoked_session_nonces.add(parts[1])
+
+    def login_web_password(self, password: str, client_ip: str = "unknown") -> dict:
+        if not self.is_web_password_enabled():
+            return {"success": True, "enabled": False, "session_token": ""}
+
+        now = time.time()
+        with self._web_auth_lock:
+            recent_fails = [ts for ts in self._web_auth_failures.get(client_ip, []) if now - ts < 60]
+            if len(recent_fails) >= 5:
+                wait_sec = max(1, int(60 - (now - recent_fails[0])))
+                return {"success": False, "code": 429, "error": f"密码尝试次数过多，请 {wait_sec} 秒后再试"}
+
+        if self._verify_web_password(str(password or "")):
+            with self._web_auth_lock:
+                self._web_auth_failures.pop(client_ip, None)
+            tok = self.issue_web_session_token()
+            self.log("SUCCESS", "system", f"🔐 Web 访问密码验证通过 (来源 IP: {client_ip})")
+            return {"success": True, "enabled": True, "session_token": tok}
+
+        with self._web_auth_lock:
+            fails = [ts for ts in self._web_auth_failures.get(client_ip, []) if now - ts < 60]
+            fails.append(now)
+            self._web_auth_failures[client_ip] = fails
+        self.log("WARN", "system", f"🔒 Web 访问密码验证失败 (来源 IP: {client_ip})")
+        return {"success": False, "code": 401, "error": "访问密码错误，请重新输入"}
+
+    def update_web_password(self, new_password: str, current_password: str = "") -> dict:
+        new_pwd = str(new_password or "")
+        cur_pwd = str(current_password or "")
+
+        with self._web_auth_lock:
+            if self.is_web_password_enabled():
+                if not cur_pwd:
+                    return {"success": False, "code": 400, "error": "已启用密码保护，修改或关闭密码时必须输入当前密码"}
+                if not self._verify_web_password(cur_pwd):
+                    return {"success": False, "code": 403, "error": "当前密码输入错误"}
+
+            if not new_pwd:
+                # Disable Web access password
+                self.web_password_hash = ""
+                self.web_session_secret = secrets.token_hex(32)
+                self._revoked_session_nonces.clear()
+                self.client.update_config({
+                    "web_password_hash": "",
+                    "web_session_secret": self.web_session_secret
+                })
+                self.log("WARN", "system", "🔓 用户已关闭 Web 管理界面访问密码保护")
+                return {"success": True, "enabled": False, "session_token": ""}
+
+            if len(new_pwd) < 4:
+                return {"success": False, "code": 400, "error": "新密码长度至少为 4 位字符"}
+
+            new_hash = self._hash_web_password(new_pwd)
+            new_secret = secrets.token_hex(32)
+            self.web_password_hash = new_hash
+            self.web_session_secret = new_secret
+            self._revoked_session_nonces.clear()
+            self.client.update_config({
+                "web_password_hash": new_hash,
+                "web_session_secret": new_secret
+            })
+            fresh_token = self.issue_web_session_token()
+            self.log("SUCCESS", "system", "🔐 Web 管理界面访问密码已更新并立即生效")
+            return {"success": True, "enabled": True, "session_token": fresh_token}
 
     def log(self, level: str, category: str, message: str, details: str = None):
         if hasattr(self, "logger") and self.logger:
@@ -397,8 +566,7 @@ class GuangyapanApp:
 
     def set_download_dir(self, new_dir: str):
         self.download_dir = new_dir.rstrip("/\\")
-        self.client.config["download_dir"] = self.download_dir
-        self.client._save_config()
+        self.client.update_config({"download_dir": self.download_dir})
         self.log("INFO", "system", f"📁 NAS 本地下载目录已更新为: {self.download_dir}")
         try:
             os.makedirs(self.download_dir, exist_ok=True)
@@ -410,6 +578,7 @@ class GuangyapanApp:
         upload_id = "up_" + str(int(time.time() * 1000)) + "_" + uuid.uuid4().hex[:6]
         file_name = custom_name or os.path.basename(file_path)
         file_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+        cancel_event = threading.Event()
 
         task = {
             "id": upload_id,
@@ -417,9 +586,9 @@ class GuangyapanApp:
             "filePath": file_path,
             "fileSize": file_size,
             "parentId": parent_id or "",
-            "status": "running",
-            "stage": "hashing",
-            "stageText": "正在计算特征哈希 (GCID / CID)...",
+            "status": "pending",
+            "stage": "queued",
+            "stageText": "排队等待上传槽位...",
             "percent": 0,
             "uploadedBytes": 0,
             "totalBytes": file_size,
@@ -427,7 +596,8 @@ class GuangyapanApp:
             "result": None,
             "error": None,
             "startTime": time.time(),
-            "finishTime": None
+            "finishTime": None,
+            "_cancel_event": cancel_event
         }
 
         with self.upload_lock:
@@ -435,9 +605,18 @@ class GuangyapanApp:
 
         def _worker():
             def _progress(info):
+                if cancel_event.is_set():
+                    return
                 stage = info.get("stage")
                 with self.upload_lock:
-                    if stage == "hash_ready":
+                    if task.get("status") == "cancelled":
+                        return
+                    if stage == "hashing":
+                        pct = info.get("percent", 0)
+                        task["stage"] = "hashing"
+                        task["percent"] = max(0, min(15, pct))
+                        task["stageText"] = f"正在单遍流式计算特征哈希: {task['percent']}%"
+                    elif stage == "hash_ready":
                         task["stage"] = "flash_checking"
                         task["stageText"] = "哈希就绪，正在检查秒传..."
                         task["percent"] = 15
@@ -449,7 +628,7 @@ class GuangyapanApp:
                     elif stage == "uploading":
                         task["stage"] = "uploading"
                         pct = info.get("percent", 0)
-                        task["percent"] = max(15, min(95, pct))
+                        task["percent"] = max(15, min(95, 15 + int(pct * 0.8)))
                         task["uploadedBytes"] = info.get("uploaded", 0)
                         task["totalBytes"] = info.get("total", file_size)
                         task["stageText"] = f"正在上传至阿里云 OSS: {pct}%"
@@ -458,27 +637,66 @@ class GuangyapanApp:
                         task["stageText"] = "数据推送完成，云端校验建档中..."
                         task["percent"] = 98
 
+            acquired = False
             try:
-                self.log("INFO", "system", f"⬆️ 开始上传文件至网盘: {file_name} (大小: {format_size(file_size)}, 目标父目录ID: '{parent_id or '根目录'}')")
-                res = self.client.upload_file(file_path, parent_id=parent_id, custom_name=file_name, progress_callback=_progress)
+                if cancel_event.is_set():
+                    return
+                self._upload_semaphore.acquire()
+                acquired = True
+                if cancel_event.is_set():
+                    return
+
                 with self.upload_lock:
+                    if task.get("status") == "cancelled":
+                        return
+                    task["status"] = "running"
+                    task["stage"] = "hashing"
+                    task["stageText"] = "正在计算特征哈希 (MD5 / GCID / CID)..."
+
+                self.log("INFO", "system", f"⬆️ 开始上传文件至网盘: {file_name} (大小: {format_size(file_size)}, 目标父目录ID: '{parent_id or '根目录'}')")
+                res = self.client.upload_file(
+                    file_path,
+                    parent_id=parent_id,
+                    custom_name=file_name,
+                    progress_callback=_progress,
+                    cancel_event=cancel_event
+                )
+                with self.upload_lock:
+                    if task.get("status") == "cancelled" or cancel_event.is_set():
+                        return
                     task["status"] = "completed"
                     task["percent"] = 100
+                    task["uploadedBytes"] = file_size
                     task["finishTime"] = time.time()
                     task["result"] = res
                     if not task.get("isInstant"):
                         task["stage"] = "completed"
                         task["stageText"] = "✅ 实体文件上传成功！"
                 self.log("SUCCESS", "system", f"⬆️ 成功上传文件至网盘: {file_name}")
-            except Exception as e:
+            except InterruptedError:
                 with self.upload_lock:
-                    task["status"] = "failed"
-                    task["stage"] = "failed"
+                    task["status"] = "cancelled"
+                    task["stage"] = "cancelled"
                     task["finishTime"] = time.time()
-                    task["error"] = str(e)
-                    task["stageText"] = f"❌ 上传失败: {e}"
-                self.log("ERROR", "system", f"❌ 上传文件至网盘失败: {file_name}", f"错误: {e}")
+                    task["stageText"] = "⏹️ 上传任务已取消"
+            except Exception as e:
+                if cancel_event.is_set():
+                    with self.upload_lock:
+                        task["status"] = "cancelled"
+                        task["stage"] = "cancelled"
+                        task["finishTime"] = time.time()
+                        task["stageText"] = "⏹️ 上传任务已取消"
+                else:
+                    with self.upload_lock:
+                        task["status"] = "failed"
+                        task["stage"] = "failed"
+                        task["finishTime"] = time.time()
+                        task["error"] = str(e)
+                        task["stageText"] = f"❌ 上传失败: {e}"
+                    self.log("ERROR", "system", f"❌ 上传文件至网盘失败: {file_name}", f"错误: {e}")
             finally:
+                if acquired:
+                    self._upload_semaphore.release()
                 if is_temp and os.path.exists(file_path):
                     try:
                         os.remove(file_path)
@@ -531,7 +749,7 @@ class GuangyapanApp:
         def _worker():
             try:
                 self.log("INFO", "system", f"📁 开始扫描 NAS 文件夹准备上传: {folder_name} (路径: {folder_path}, 目标父目录ID: '{target_parent_id or '根目录'}')")
-                
+
                 # Step 1: Scan directories & files
                 all_rel_dirs = set()
                 all_files = []  # list of (rel_f, abs_f, sz, rel_dir, fname)
@@ -540,7 +758,6 @@ class GuangyapanApp:
                 for root, dirs, files in os.walk(folder_path):
                     if cancel_event.is_set():
                         break
-                    # Filter ignored dirs in place to prune subtree traversal
                     dirs[:] = [d for d in dirs if not is_ignored_entry(d)]
 
                     rel_root = os.path.relpath(root, folder_path).replace("\\", "/")
@@ -578,9 +795,14 @@ class GuangyapanApp:
                 self.log("INFO", "system", f"📁 扫描完成: {folder_name}，共计 {total_files_count} 个文件，总大小 {format_size(total_bytes)}，开始同步云端目录树")
 
                 # Step 2: Create root folder on Guangyapan
-                root_cloud_id = self.client.get_or_create_folder(folder_name, parent_id=target_parent_id)
+                parent_subfolders, _ = self.client.list_folder_children_map(target_parent_id)
+                root_existed = (folder_name in parent_subfolders)
+                root_cloud_id = self.client.get_or_create_folder(folder_name, parent_id=target_parent_id, existing_folders=parent_subfolders)
                 dir_map = {"": root_cloud_id}
                 cloud_cache = {}  # parent_cloud_id -> (subfolders_map, files_map)
+                if not root_existed:
+                    cloud_cache[root_cloud_id] = ({}, {})
+                cloud_cache_lock = threading.Lock()
 
                 # Sort relative dirs by depth
                 sorted_rel_dirs = sorted(list(all_rel_dirs), key=lambda d: d.count("/"))
@@ -590,6 +812,8 @@ class GuangyapanApp:
                     parts = rdir.split("/")
                     cur_accum = ""
                     for part in parts:
+                        if cancel_event.is_set():
+                            break
                         parent_accum = cur_accum
                         cur_accum = (cur_accum + "/" + part).lstrip("/")
                         if cur_accum in dir_map:
@@ -598,9 +822,11 @@ class GuangyapanApp:
                         if parent_cid not in cloud_cache:
                             cloud_cache[parent_cid] = self.client.list_folder_children_map(parent_cid)
                         existing_subfolders, _ = cloud_cache[parent_cid]
+                        existed_in_cloud = (part in existing_subfolders)
                         part_cid = self.client.get_or_create_folder(part, parent_id=parent_cid, existing_folders=existing_subfolders)
                         dir_map[cur_accum] = part_cid
-                        if part_cid not in cloud_cache:
+                        # Only pre-seed empty cache when the subfolder was newly created on cloud!
+                        if not existed_in_cloud and part_cid not in cloud_cache:
                             cloud_cache[part_cid] = ({}, {})
 
                 if cancel_event.is_set():
@@ -621,8 +847,16 @@ class GuangyapanApp:
                 for item in all_files:
                     file_q.put(item)
 
-                progress_lock = threading.Lock()
                 last_speed_check = [time.time(), task["finishedBytes"]]
+
+                def _get_cloud_files(cid: str):
+                    with cloud_cache_lock:
+                        if cid in cloud_cache:
+                            return cloud_cache[cid][1]
+                    fetched = self.client.list_folder_children_map(cid)
+                    with cloud_cache_lock:
+                        cloud_cache.setdefault(cid, fetched)
+                        return cloud_cache[cid][1]
 
                 def _file_worker():
                     while not file_q.empty() and not cancel_event.is_set():
@@ -632,14 +866,11 @@ class GuangyapanApp:
                             break
 
                         target_cid = dir_map.get(rel_dir, root_cloud_id)
-                        # Check cloud cache for duplicate
-                        if target_cid not in cloud_cache:
-                            cloud_cache[target_cid] = self.client.list_folder_children_map(target_cid)
-                        _, cloud_files = cloud_cache[target_cid]
+                        cloud_files = _get_cloud_files(target_cid)
 
                         # Incremental skip if same name and size exists
                         if fname in cloud_files and cloud_files[fname] == sz:
-                            with progress_lock:
+                            with self.folder_upload_lock:
                                 task["skippedFiles"] += 1
                                 task["finishedFiles"] += 1
                                 task["finishedBytes"] += sz
@@ -652,12 +883,12 @@ class GuangyapanApp:
                         # Upload with retry
                         success = False
                         last_err = None
-                        for attempt in range(2):
+                        for _ in range(2):
                             if cancel_event.is_set():
                                 break
                             try:
                                 def _single_prog(pinfo):
-                                    with progress_lock:
+                                    with self.folder_upload_lock:
                                         task["currentFile"] = rel_f
                                         pct = pinfo.get("percent", 0)
                                         task["currentFilePercent"] = pct
@@ -671,23 +902,35 @@ class GuangyapanApp:
                                             last_speed_check[0] = now
                                             last_speed_check[1] = task["finishedBytes"]
 
-                                self.client.upload_file(abs_f, parent_id=target_cid, custom_name=fname, progress_callback=_single_prog)
+                                self.client.upload_file(
+                                    abs_f,
+                                    parent_id=target_cid,
+                                    custom_name=fname,
+                                    progress_callback=_single_prog,
+                                    cancel_event=cancel_event
+                                )
                                 success = True
+                                break
+                            except InterruptedError as ie:
+                                last_err = ie
                                 break
                             except Exception as e:
                                 last_err = e
+                                if cancel_event.is_set():
+                                    break
                                 time.sleep(1)
 
-                        with progress_lock:
-                            if success:
-                                task["finishedFiles"] += 1
-                                task["finishedBytes"] += sz
-                            else:
-                                task["failedFiles"] += 1
-                                task["errors"].append({"file": rel_f, "error": str(last_err)})
-                            if task["totalBytes"] > 0:
-                                task["overallPercent"] = min(100, int((task["finishedBytes"] / task["totalBytes"]) * 100))
-                            task["stageText"] = f"正在传输: {task['finishedFiles']}/{task['totalFiles']} (成功: {task['finishedFiles'] - task['skippedFiles']}, 跳过: {task['skippedFiles']}, 失败: {task['failedFiles']})"
+                        if not cancel_event.is_set():
+                            with self.folder_upload_lock:
+                                if success:
+                                    task["finishedFiles"] += 1
+                                    task["finishedBytes"] += sz
+                                else:
+                                    task["failedFiles"] += 1
+                                    task["errors"].append({"file": rel_f, "error": str(last_err)})
+                                if task["totalBytes"] > 0:
+                                    task["overallPercent"] = min(100, int((task["finishedBytes"] / task["totalBytes"]) * 100))
+                                task["stageText"] = f"正在传输: {task['finishedFiles']}/{task['totalFiles']} (成功: {task['finishedFiles'] - task['skippedFiles']}, 跳过: {task['skippedFiles']}, 失败: {task['failedFiles']})"
 
                         file_q.task_done()
 
@@ -763,9 +1006,13 @@ class GuangyapanApp:
         }
 
         # Step 1: Create root folder on Guangyapan
-        root_cloud_id = self.client.get_or_create_folder(folder_name, parent_id=target_parent_id)
+        parent_subfolders, _ = self.client.list_folder_children_map(target_parent_id)
+        root_existed = (folder_name in parent_subfolders)
+        root_cloud_id = self.client.get_or_create_folder(folder_name, parent_id=target_parent_id, existing_folders=parent_subfolders)
         dir_map = {"": root_cloud_id}
         cloud_cache = {}
+        if not root_existed:
+            cloud_cache[root_cloud_id] = ({}, {})
 
         # Step 2: Create directories
         sorted_dirs = sorted(directories, key=lambda d: d.count("/"))
@@ -784,9 +1031,10 @@ class GuangyapanApp:
                 if parent_cid not in cloud_cache:
                     cloud_cache[parent_cid] = self.client.list_folder_children_map(parent_cid)
                 existing_subfolders, _ = cloud_cache[parent_cid]
+                existed_in_cloud = (part in existing_subfolders)
                 part_cid = self.client.get_or_create_folder(part, parent_id=parent_cid, existing_folders=existing_subfolders)
                 dir_map[cur_accum] = part_cid
-                if part_cid not in cloud_cache:
+                if not existed_in_cloud and part_cid not in cloud_cache:
                     cloud_cache[part_cid] = ({}, {})
 
         task["_dir_map"] = dir_map
@@ -838,7 +1086,11 @@ class GuangyapanApp:
         with self.upload_lock:
             if task_id in self.upload_tasks:
                 t = self.upload_tasks[task_id]
+                cancel_ev = t.get("_cancel_event")
+                if cancel_ev:
+                    cancel_ev.set()
                 t["status"] = "cancelled"
+                t["stage"] = "cancelled"
                 t["stageText"] = "上传已取消"
                 t["finishTime"] = time.time()
                 self.log("WARN", "system", f"⏹️ 取消了单文件上传任务: {t.get('fileName') or task_id}")
@@ -862,12 +1114,10 @@ class GuangyapanApp:
     def get_all_upload_tasks(self) -> dict:
         with self.upload_lock, self.folder_upload_lock:
             all_tasks = {}
-            # Single file upload tasks
             for uid, t in self.upload_tasks.items():
-                item = dict(t)
+                item = {k: v for k, v in t.items() if not k.startswith("_")}
                 item["taskType"] = "file"
                 all_tasks[uid] = item
-            # Folder upload tasks
             for fid, ft in self.folder_upload_tasks.items():
                 clean_ft = {k: v for k, v in ft.items() if not k.startswith("_")}
                 clean_ft["taskType"] = "folder"
@@ -898,8 +1148,7 @@ class GuangyapanApp:
             except Exception:
                 pass
 
-        self.client.config["strm_config"] = self.strm_config
-        self.client._save_config()
+        self.client.update_config({"strm_config": dict(self.strm_config)})
         return self.strm_config
 
     def get_strm_redirect_url(self, file_id: str) -> str:
@@ -1019,6 +1268,8 @@ class GuangyapanApp:
 
         def worker():
             expected_strm_set = set()
+            strm_path_owners = {}  # norm_path -> fid (disambiguate Movie.mp4 vs Movie.mkv)
+            scan_had_errors = [False]
             try:
                 os.makedirs(base_out_dir, exist_ok=True)
                 fix_permissions(base_out_dir)
@@ -1026,10 +1277,17 @@ class GuangyapanApp:
 
                 def write_strm_file(fid: str, fname: str, local_dir: str):
                     safe_name = sanitize_fs_name(fname)
-                    stem, _ = os.path.splitext(safe_name)
+                    stem, raw_ext = os.path.splitext(safe_name)
                     strm_name = f"{stem}.strm"
                     strm_path = os.path.join(local_dir, strm_name).replace("\\", "/")
-                    expected_strm_set.add(os.path.normcase(os.path.abspath(strm_path)))
+                    norm_cand = os.path.normcase(os.path.abspath(strm_path))
+                    if norm_cand in strm_path_owners and strm_path_owners[norm_cand] != fid:
+                        ext_tag = raw_ext.lstrip(".").lower() or "alt"
+                        strm_name = f"{stem}_{ext_tag}.strm"
+                        strm_path = os.path.join(local_dir, strm_name).replace("\\", "/")
+                        norm_cand = os.path.normcase(os.path.abspath(strm_path))
+                    strm_path_owners[norm_cand] = fid
+                    expected_strm_set.add(norm_cand)
 
                     enc_fid = urllib.parse.quote(str(fid), safe="")
                     enc_name = urllib.parse.quote(fname, safe="")
@@ -1069,7 +1327,6 @@ class GuangyapanApp:
                         action_taken = "created"
 
                     recent = self.strm_status.get("recentFiles", [])
-                    # Remove existing entry with same strmPath if any
                     recent = [r for r in recent if r.get("strmPath") != strm_path]
                     recent.insert(0, {
                         "fileId": fid,
@@ -1110,7 +1367,14 @@ class GuangyapanApp:
                     self.strm_status["currentDir"] = rel_display
                     self._add_strm_log(f"📂 扫描目录: {rel_display}")
 
-                    items = self.client.list_all_files(parent_id=pid)
+                    try:
+                        items = self.client.list_all_files(parent_id=pid)
+                    except Exception as scan_err:
+                        scan_had_errors[0] = True
+                        self.strm_status["failedCount"] += 1
+                        self._add_strm_log(f"❌ 目录读取失败 ({rel_display}): {scan_err}")
+                        return
+
                     for item in items:
                         if self.strm_cancel_flag:
                             return
@@ -1157,18 +1421,21 @@ class GuangyapanApp:
                     scan_folder(target_parent_id, target_cloud_path or "全部文件", start_local_dir)
 
                     if do_clean and not self.strm_cancel_flag and os.path.exists(start_local_dir):
-                        for root_d, _, files in os.walk(start_local_dir):
-                            for f in files:
-                                if f.lower().endswith(".strm"):
-                                    full_p = os.path.join(root_d, f)
-                                    norm_p = os.path.normcase(os.path.abspath(full_p))
-                                    if norm_p not in expected_strm_set:
-                                        try:
-                                            os.remove(full_p)
-                                            self.strm_status["cleanedFiles"] += 1
-                                            self._add_strm_log(f"🗑️ 清理失效 STRM: {f}")
-                                        except Exception:
-                                            pass
+                        if scan_had_errors[0]:
+                            self._add_strm_log("⚠️ 本次扫描存在云端目录读取失败，为保护本地影视库已跳过孤儿 STRM 清理")
+                        else:
+                            for root_d, _, files in os.walk(start_local_dir):
+                                for f in files:
+                                    if f.lower().endswith(".strm"):
+                                        full_p = os.path.join(root_d, f)
+                                        norm_p = os.path.normcase(os.path.abspath(full_p))
+                                        if norm_p not in expected_strm_set:
+                                            try:
+                                                os.remove(full_p)
+                                                self.strm_status["cleanedFiles"] += 1
+                                                self._add_strm_log(f"🗑️ 清理失效 STRM: {f}")
+                                            except Exception:
+                                                pass
 
                 if self.strm_cancel_flag:
                     self.strm_status["status"] = "cancelled"
@@ -1217,9 +1484,21 @@ class GuangyapanApp:
                 self.start_strm_sync_task(reason=f"离线下载完成联动 ({sample_name})")
 
     def _strm_background_scheduler(self):
-        """Background daemon checking scheduled STRM sync intervals."""
+        """Background daemon checking scheduled STRM sync intervals and unattended offline task completion."""
         while True:
             time.sleep(30)
+            now = time.time()
+            try:
+                if self.client.access_token and self.strm_config.get("auto_sync_offline", True):
+                    # Poll every 30s within 20 min of an offline task submission, otherwise every 90s
+                    poll_gap = 30 if (now - self._recent_offline_submit_ts < 1200) else 90
+                    if (now - self._last_offline_poll_ts) >= poll_gap:
+                        self._last_offline_poll_ts = now
+                        res = self.client.list_cloud_tasks(page=0, page_size=50)
+                        self.check_offline_tasks_for_strm(res.get("list") or [])
+            except Exception:
+                pass
+
             try:
                 interval_min = int(self.strm_config.get("schedule_interval_min") or 0)
                 if interval_min > 0 and self.client.access_token and not self.strm_status.get("running"):
@@ -1236,8 +1515,7 @@ class GuangyapanApp:
             val = 3
         old_val = self.max_concurrent_downloads
         self.max_concurrent_downloads = val
-        self.client.config["max_concurrent_downloads"] = val
-        self.client._save_config()
+        self.client.update_config({"max_concurrent_downloads": val})
         self._schedule_downloads()
         if old_val != val:
             self.log("INFO", "system", f"⚡ 最大同时下载任务数调整为: {self.max_concurrent_downloads}")
@@ -1250,21 +1528,32 @@ class GuangyapanApp:
             val = 20
         old_val = self.file_page_size
         self.file_page_size = val
-        self.client.config["file_page_size"] = val
-        self.client._save_config()
+        self.client.update_config({"file_page_size": val})
         if old_val != val:
             self.log("INFO", "system", f"📄 文件列表每页显示数量调整为: {self.file_page_size}")
         return self.file_page_size
 
+    def get_downloads_snapshot(self) -> dict:
+        with self.download_queue_lock:
+            return {tid: dict(t) for tid, t in self.downloads.items()}
+
     def _run_download_worker(self, task_id: str):
-        task = self.downloads.get(task_id)
-        if not task:
+        with self.download_queue_lock:
+            task = self.downloads.get(task_id)
+            if not task or task.get("status") in ("cancelled", "pending"):
+                should_abort = True
+            else:
+                should_abort = False
+                file_id = task["fileId"]
+                out_path = task["path"]
+                target_dir = task["targetDir"]
+                file_name = task.get("fileName", "")
+                task["status"] = "getting_url"
+                task["speed"] = "获取直链中..."
+
+        if should_abort:
             self._schedule_downloads()
             return
-
-        file_id = task["fileId"]
-        out_path = task["path"]
-        target_dir = task["targetDir"]
 
         try:
             try:
@@ -1273,69 +1562,76 @@ class GuangyapanApp:
             except Exception:
                 pass
 
-            if task.get("status") in ("cancelled", "pending"):
-                return
-
-            task["status"] = "getting_url"
-            task["speed"] = "获取直链中..."
-            self.log("INFO", "download", f"⬇️ 开始下载任务: {task.get('fileName', '')}", f"任务ID: {task_id} | 路径: {out_path}")
+            self.log("INFO", "download", f"⬇️ 开始下载任务: {file_name}", f"任务ID: {task_id} | 路径: {out_path}")
             dl_info = self.client.get_download_url(file_id)
             signed_url = dl_info.get("signedURL")
             if not signed_url:
                 raise RuntimeError("未能获取到下载直链 (请检查网盘账号或文件是否存在)")
 
-            if task.get("status") in ("cancelled", "pending"):
-                return
-
-            task["status"] = "downloading"
-            task["speed"] = "连接中..."
+            with self.download_queue_lock:
+                t_curr = self.downloads.get(task_id)
+                if not t_curr or t_curr.get("status") != "getting_url":
+                    return
+                t_curr["status"] = "downloading"
+                t_curr["speed"] = "连接中..."
 
             def progress(p):
-                if task_id not in self.downloads:
-                    return
-                if "percent" in p:
-                    self.downloads[task_id]["percent"] = p["percent"]
-                if "speed" in p:
-                    self.downloads[task_id]["speed"] = p["speed"]
-                if "downloaded" in p:
-                    self.downloads[task_id]["downloaded"] = p["downloaded"]
-                if "total" in p:
-                    self.downloads[task_id]["total"] = p["total"]
-                if "eta" in p:
-                    self.downloads[task_id]["eta"] = p["eta"]
-                elif "raw" in p:
-                    self.downloads[task_id]["raw"] = p["raw"]
+                with self.download_queue_lock:
+                    t_item = self.downloads.get(task_id)
+                    if not t_item or t_item.get("status") != "downloading":
+                        return
+                    if "percent" in p:
+                        t_item["percent"] = p["percent"]
+                    if "speed" in p:
+                        t_item["speed"] = p["speed"]
+                    if "downloaded" in p:
+                        t_item["downloaded"] = p["downloaded"]
+                    if "total" in p:
+                        t_item["total"] = p["total"]
+                    if "eta" in p:
+                        t_item["eta"] = p["eta"]
+                    elif "raw" in p:
+                        t_item["raw"] = p["raw"]
 
             ok = self.downloader.download(signed_url, out_path, progress, task_id=task_id)
-            if task_id not in self.downloads:
-                return
-            curr_status = self.downloads[task_id].get("status")
-            if curr_status == "pending":
-                # Re-queued due to concurrency limit reduction; keep partial progress
-                self.downloads[task_id]["speed"] = "排队等待中"
-                self.downloads[task_id]["eta"] = "--"
-                return
-            if curr_status == "cancelled":
-                return
+            with self.download_queue_lock:
+                t_item = self.downloads.get(task_id)
+                if not t_item:
+                    return
+                curr_status = t_item.get("status")
+                if curr_status == "pending":
+                    t_item["speed"] = "排队等待中"
+                    t_item["eta"] = "--"
+                    return
+                if curr_status == "cancelled":
+                    return
+
+                if ok:
+                    t_item["status"] = "completed"
+                    t_item["percent"] = 100
+                    t_item["speed"] = "完成"
+                    t_item["eta"] = "0s"
+                    t_item["finishTime"] = time.time()
+                    t_item["error"] = None
+                else:
+                    t_item["status"] = "failed"
+                    t_item["error"] = "下载未正常完成"
 
             if ok:
-                self.downloads[task_id]["status"] = "completed"
-                self.downloads[task_id]["percent"] = 100
-                self.downloads[task_id]["speed"] = "完成"
-                self.downloads[task_id]["eta"] = "0s"
-                self.downloads[task_id]["finishTime"] = time.time()
-                self.downloads[task_id]["error"] = None
                 fix_permissions(out_path)
-                self.log("SUCCESS", "download", f"✅ 下载完成: {task.get('fileName', '')}", f"保存路径: {out_path}")
+                self.log("SUCCESS", "download", f"✅ 下载完成: {file_name}", f"保存路径: {out_path}")
             else:
-                self.downloads[task_id]["status"] = "failed"
-                self.downloads[task_id]["error"] = "下载未正常完成"
-                self.log("ERROR", "download", f"❌ 下载未完成: {task.get('fileName', '')}", f"任务ID: {task_id}")
+                self.log("ERROR", "download", f"❌ 下载未完成: {file_name}", f"任务ID: {task_id}")
         except Exception as e:
-            if task_id in self.downloads and self.downloads[task_id].get("status") not in ("cancelled", "pending"):
-                self.downloads[task_id]["status"] = "failed"
-                self.downloads[task_id]["error"] = str(e)
-                self.log("ERROR", "download", f"❌ 下载发生异常: {task.get('fileName', '')}", f"错误: {e}")
+            logged_err = False
+            with self.download_queue_lock:
+                t_item = self.downloads.get(task_id)
+                if t_item and t_item.get("status") not in ("cancelled", "pending"):
+                    t_item["status"] = "failed"
+                    t_item["error"] = str(e)
+                    logged_err = True
+            if logged_err:
+                self.log("ERROR", "download", f"❌ 下载发生异常: {file_name}", f"错误: {e}")
         finally:
             self._schedule_downloads()
 
@@ -1349,7 +1645,6 @@ class GuangyapanApp:
             ]
             active_tasks.sort(key=lambda x: x.get("seq", 0))
 
-            # If concurrency limit was lowered below active count, pause newest active tasks back to pending
             if len(active_tasks) > self.max_concurrent_downloads:
                 excess = active_tasks[self.max_concurrent_downloads:]
                 for t in excess:
@@ -1374,13 +1669,13 @@ class GuangyapanApp:
             self.downloader.cancel_task(tid)
 
         for tid in to_start:
+            self.downloader.reset_cancelled(tid)
             threading.Thread(target=self._run_download_worker, args=(tid,), daemon=True).start()
 
     def _resolve_conflict_filename(self, target_dir: str, file_name: str, conflict_policy: str = "overwrite") -> str:
         safe_name = sanitize_fs_name(file_name)
         full_path = os.path.join(target_dir, safe_name)
         aria2_ctrl = full_path + ".aria2"
-        # Only treat as existing complete file if file exists and no .aria2 resume file is present
         if os.path.exists(full_path) and not os.path.exists(aria2_ctrl):
             if conflict_policy == "skip":
                 return ""
@@ -1396,7 +1691,8 @@ class GuangyapanApp:
 
     def _enqueue_single_download(self, file_id: str, file_name: str, target_dir: str, file_size: int = 0) -> str:
         target_dir = (target_dir or self.download_dir).rstrip("/\\").replace("\\", "/")
-        out_path = os.path.join(target_dir, file_name).replace("\\", "/")
+        safe_name = sanitize_fs_name(file_name)
+        out_path = os.path.join(target_dir, safe_name).replace("\\", "/")
         with self.download_queue_lock:
             self._task_seq += 1
             seq = self._task_seq
@@ -1405,7 +1701,7 @@ class GuangyapanApp:
                 "taskId": task_id,
                 "seq": seq,
                 "fileId": file_id,
-                "fileName": file_name,
+                "fileName": safe_name,
                 "status": "pending",
                 "percent": 0,
                 "speed": "排队等待中",
@@ -1422,7 +1718,7 @@ class GuangyapanApp:
 
     def start_download_task(self, file_id: str, file_name: str, target_dir: str = None, file_size: int = 0):
         task_id = self._enqueue_single_download(file_id, file_name, target_dir or self.download_dir, file_size=file_size)
-        self.log("INFO", "download", f"📥 添加下载任务: {file_name}", f"文件ID: {file_id} | 大小: {format_size(file_size) if file_size else '未知'}")
+        self.log("INFO", "download", f"📥 添加下载任务: {sanitize_fs_name(file_name)}", f"文件ID: {file_id} | 大小: {format_size(file_size) if file_size else '未知'}")
         self._schedule_downloads()
         return task_id
 
@@ -1459,8 +1755,6 @@ class GuangyapanApp:
                 tid = self._enqueue_single_download(fid, resolved_name, base_target_dir, file_size=fsize)
                 queued_ids.append(tid)
 
-        # Process up to 5 folders synchronously so the user immediately sees queued tasks,
-        # and if more nested folders remain, continue expanding in background
         sync_folders_processed = 0
         while folder_queue and sync_folders_processed < 5:
             curr_fid, curr_local_dir = folder_queue.pop(0)
@@ -1547,16 +1841,21 @@ class GuangyapanApp:
             t["error"] = None
             t["finishTime"] = None
             fn = t.get("fileName", "")
+        self.downloader.reset_cancelled(task_id)
         self.log("INFO", "download", f"🔄 重试下载任务: {fn} (ID: {task_id})")
         self._schedule_downloads()
         return True
 
     def cancel_download_task(self, task_id: str):
-        if task_id in self.downloads:
-            fn = self.downloads[task_id].get("fileName", "")
-            self.downloads[task_id]["status"] = "cancelled"
-            self.downloads[task_id]["speed"] = "已取消"
-            self.downloads[task_id]["eta"] = "--"
+        fn = None
+        with self.download_queue_lock:
+            t = self.downloads.get(task_id)
+            if t:
+                fn = t.get("fileName", "")
+                t["status"] = "cancelled"
+                t["speed"] = "已取消"
+                t["eta"] = "--"
+        if fn is not None:
             self.downloader.cancel_task(task_id)
             self.log("WARN", "download", f"⏹️ 取消下载任务: {fn} (ID: {task_id})")
             self._schedule_downloads()
@@ -1579,7 +1878,7 @@ class GuangyapanApp:
         if not file_path:
             return False
         removed = False
-        for p in (file_path, file_path + ".aria2"):
+        for p in (file_path, file_path + ".aria2", file_path + ".tmp"):
             try:
                 if os.path.isfile(p) or os.path.islink(p):
                     os.remove(p)
@@ -1589,18 +1888,16 @@ class GuangyapanApp:
         return removed
 
     def delete_download_task(self, task_id: str, delete_file: bool = False) -> dict:
-        task = None
-        was_running = False
-        if task_id in self.downloads:
-            was_running = self.downloads[task_id].get("status") in ("downloading", "getting_url")
+        with self.download_queue_lock:
+            task = self.downloads.pop(task_id, None)
+            was_running = bool(task and task.get("status") in ("downloading", "getting_url"))
+        if task:
             self.downloader.cancel_task(task_id)
-            with self.download_queue_lock:
-                task = self.downloads.pop(task_id, None)
             self._schedule_downloads()
         file_deleted = False
         if task and delete_file:
             if was_running:
-                time.sleep(0.2)
+                time.sleep(0.25)
             file_deleted = self._remove_local_task_files(task.get("path", ""))
         self.log("INFO", "download", f"🗑️ 移除下载任务: {task.get('fileName', '') if task else task_id}" + (" (已同步删除本地文件)" if file_deleted else ""))
         return {"deleted": bool(task), "fileDeleted": file_deleted}
@@ -4046,11 +4343,41 @@ HTML_PAGE = """<!DOCTYPE html>
               </div>
             </div>
 
+            <!-- Setting 2.5: Web Access Password Protection -->
+            <div class="setting-card">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                <div class="setting-card-title" style="margin-bottom: 0;">🔒 Web 访问密码与安全保护</div>
+                <span class="fnos-badge" id="webPwdStatusBadge" style="background: var(--bg-input); color: var(--text-muted); border: 1px solid var(--border-subtle);">🔓 未启用</span>
+              </div>
+              <div class="setting-card-desc" style="margin-top: 4px;">
+                启用后，打开本应用网页管理界面需先输入访问密码（采用 PBKDF2-SHA256 加密存储）。飞牛影视 / Emby / Infuse 播放 <code>.strm</code> 302 串流不受影响。
+              </div>
+              <div id="settingWebCurrentPwdRow" style="display: none; margin-top: 6px;">
+                <label style="font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 4px; display: block;">当前访问密码</label>
+                <input type="password" class="form-input" id="settingWebCurrentPwdInput" style="width: 100%;" placeholder="修改或关闭密码时需输入当前密码验证身份" autocomplete="current-password">
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-top: 6px;">
+                <div>
+                  <label style="font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 4px; display: block;">新访问密码</label>
+                  <input type="password" class="form-input" id="settingWebNewPwdInput" style="width: 100%;" placeholder="输入新访问密码（至少 4 位）" autocomplete="new-password">
+                </div>
+                <div>
+                  <label style="font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 4px; display: block;">确认新密码</label>
+                  <input type="password" class="form-input" id="settingWebConfirmPwdInput" style="width: 100%;" placeholder="再次输入新访问密码" autocomplete="new-password">
+                </div>
+              </div>
+              <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center;">
+                <button type="button" class="btn-primary btn-sm" onclick="saveWebPasswordSetting()">💾 保存/更新密码</button>
+                <button type="button" class="btn-danger btn-sm" id="disableWebPwdBtn" onclick="disableWebPasswordSetting()" style="display: none;">🔓 关闭密码保护</button>
+                <button type="button" class="btn-secondary btn-sm" id="lockWebSessionBtn" onclick="lockCurrentWebSession()" style="display: none;">🔒 锁定当前会话</button>
+              </div>
+            </div>
+
             <!-- Setting 3: About & Update Check -->
             <div class="setting-card">
               <div class="setting-card-title">ℹ️ 应用介绍与更新检查</div>
               <div class="setting-card-desc">
-                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.7</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
+                当前运行版本: <strong id="aboutCurrentVersion" style="color: var(--brand);">v1.2.8</strong> · 由 <strong>chaos</strong> 专为飞牛 fnOS 深度适配打造。
               </div>
               <div style="background: var(--bg-input); padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); font-size: 12px; margin-bottom: 4px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 8px; flex-wrap: wrap;">
@@ -4917,10 +5244,303 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- Web Access Password Lock Screen Modal -->
+  <div class="modal-backdrop" id="webAuthModal" style="z-index: 20000; display: none; backdrop-filter: blur(12px); background: rgba(15, 23, 42, 0.82);">
+    <div class="modal" style="width: 390px; max-width: 92vw; padding: 26px 24px;">
+      <div style="text-align: center; margin-bottom: 18px;">
+        <div style="width: 52px; height: 52px; margin: 0 auto 12px; border-radius: 14px; background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(59, 130, 246, 0.3); display: flex; align-items: center; justify-content: center; font-size: 26px;">🔒</div>
+        <div style="font-size: 17px; font-weight: 700; color: var(--text-main);">光鸭网盘 · 访问受保护</div>
+        <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 5px;">请输入 Web 访问密码以解锁管理控制台</div>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 10px;">
+        <input type="password" class="form-input" id="webAuthPasswordInput" placeholder="请输入访问密码..." autocomplete="current-password" style="width: 100%; height: 40px; font-size: 14px; text-align: center;" onkeydown="if(event.key==='Enter'){event.preventDefault();submitWebAuthLogin();}">
+        <div id="webAuthErrorMsg" style="display: none; font-size: 12px; color: #ef4444; text-align: center; font-weight: 500;"></div>
+        <button type="button" class="btn-primary" id="webAuthSubmitBtn" style="width: 100%; height: 40px; justify-content: center; font-size: 14px; font-weight: 600;" onclick="submitWebAuthLogin()">🔓 解锁进入</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Component -->
   <div id="toast"></div>
 
   <script>
+
+    // ================= CORE ESCAPING & SHARED HELPERS =================
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function escapeJsAttr(str) {
+      if (str === null || str === undefined) return "";
+      const bs = String.fromCharCode(92);
+      const sq = String.fromCharCode(39);
+      const cr = String.fromCharCode(13);
+      const lf = String.fromCharCode(10);
+      const jsEscaped = String(str)
+        .split(bs).join(bs + bs)
+        .split(sq).join(bs + sq)
+        .split(cr).join("")
+        .split(lf).join(bs + "n");
+      return escapeHtml(jsEscaped);
+    }
+
+    function getFileIcon(name) {
+      if (!name) return "📄";
+      const ext = String(name).split(".").pop().toLowerCase();
+      if (["mp4", "mkv", "avi", "mov", "wmv", "flv", "ts", "m2ts", "iso", "rmvb", "webm"].includes(ext)) return "🎬";
+      if (["mp3", "flac", "wav", "aac", "ogg", "m4a", "ape"].includes(ext)) return "🎵";
+      if (["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"].includes(ext)) return "🖼️";
+      if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].includes(ext)) return "📦";
+      if (["torrent"].includes(ext)) return "⚡";
+      if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md"].includes(ext)) return "📝";
+      return "📄";
+    }
+
+    // ================= WEB ACCESS PASSWORD & SESSION GUARD =================
+    let webSessionToken = "";
+    try {
+      webSessionToken = localStorage.getItem("gyp_web_session") || "";
+    } catch (_e) {}
+    let isWebAuthLocked = false;
+    let webPasswordEnabledState = false;
+    let hasBootstrappedData = false;
+
+    const _nativeFetch = window.fetch.bind(window);
+    window.fetch = async function(input, init) {
+      const reqUrl = (typeof input === "string") ? input : (input && input.url ? input.url : "");
+      const opts = init ? Object.assign({}, init) : {};
+      if (reqUrl.startsWith("/api/") || reqUrl.includes("/api/")) {
+        const headers = new Headers(opts.headers || {});
+        if (webSessionToken && !headers.has("X-Web-Session")) {
+          headers.set("X-Web-Session", webSessionToken);
+        }
+        opts.headers = headers;
+        if (!opts.credentials) {
+          opts.credentials = "same-origin";
+        }
+      }
+      const res = await _nativeFetch(input, opts);
+      if (res.status === 401 && !reqUrl.includes("/api/web-auth/login") && !reqUrl.includes("/api/web-auth/status") && !reqUrl.includes("/api/web-auth/password")) {
+        try {
+          const cloned = res.clone();
+          const errData = await cloned.json();
+          if (errData && errData.web_auth_required) {
+            showWebAuthLockScreen();
+          }
+        } catch (_e) {
+          showWebAuthLockScreen();
+        }
+      }
+      return res;
+    };
+
+    function showWebAuthLockScreen(errMsg = "") {
+      isWebAuthLocked = true;
+      const modal = document.getElementById("webAuthModal");
+      const input = document.getElementById("webAuthPasswordInput");
+      const errEl = document.getElementById("webAuthErrorMsg");
+      if (errEl) {
+        if (errMsg) {
+          errEl.innerText = errMsg;
+          errEl.style.display = "block";
+        } else {
+          errEl.innerText = "";
+          errEl.style.display = "none";
+        }
+      }
+      if (modal) {
+        modal.style.display = "flex";
+      }
+      setTimeout(() => {
+        if (input) input.focus();
+      }, 60);
+    }
+
+    async function submitWebAuthLogin() {
+      const input = document.getElementById("webAuthPasswordInput");
+      const errEl = document.getElementById("webAuthErrorMsg");
+      const btn = document.getElementById("webAuthSubmitBtn");
+      const pwd = input ? input.value : "";
+      if (!pwd) {
+        if (errEl) {
+          errEl.innerText = "请输入访问密码";
+          errEl.style.display = "block";
+        }
+        if (input) input.focus();
+        return;
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.innerText = "验证中...";
+      }
+      if (errEl) {
+        errEl.innerText = "";
+        errEl.style.display = "none";
+      }
+      try {
+        const res = await fetch("/api/web-auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pwd })
+        });
+        const d = await res.json();
+        if (!res.ok || !d.success) {
+          if (errEl) {
+            errEl.innerText = d.error || "访问密码错误";
+            errEl.style.display = "block";
+          }
+          if (input) {
+            input.select();
+            input.focus();
+          }
+          return;
+        }
+        webSessionToken = d.session_token || "";
+        try {
+          if (webSessionToken) localStorage.setItem("gyp_web_session", webSessionToken);
+        } catch (_e) {}
+        isWebAuthLocked = false;
+        webPasswordEnabledState = true;
+        syncWebPasswordSettingUI(true);
+        if (input) input.value = "";
+        const modal = document.getElementById("webAuthModal");
+        if (modal) modal.style.display = "none";
+        showToast("🔓 验证通过，已解锁控制台");
+        await loadInitialAppData();
+      } catch (e) {
+        if (errEl) {
+          errEl.innerText = "网络请求异常: " + e.message;
+          errEl.style.display = "block";
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerText = "🔓 解锁进入";
+        }
+      }
+    }
+
+    function syncWebPasswordSettingUI(enabled) {
+      webPasswordEnabledState = !!enabled;
+      const badge = document.getElementById("webPwdStatusBadge");
+      const curRow = document.getElementById("settingWebCurrentPwdRow");
+      const disBtn = document.getElementById("disableWebPwdBtn");
+      const lockBtn = document.getElementById("lockWebSessionBtn");
+      if (badge) {
+        if (webPasswordEnabledState) {
+          badge.innerText = "🔐 已启用密码保护";
+          badge.style.background = "rgba(16, 185, 129, 0.12)";
+          badge.style.color = "#10b981";
+          badge.style.borderColor = "rgba(16, 185, 129, 0.3)";
+        } else {
+          badge.innerText = "🔓 未启用";
+          badge.style.background = "var(--bg-input)";
+          badge.style.color = "var(--text-muted)";
+          badge.style.borderColor = "var(--border-subtle)";
+        }
+      }
+      if (curRow) curRow.style.display = webPasswordEnabledState ? "block" : "none";
+      if (disBtn) disBtn.style.display = webPasswordEnabledState ? "inline-flex" : "none";
+      if (lockBtn) lockBtn.style.display = webPasswordEnabledState ? "inline-flex" : "none";
+    }
+
+    async function saveWebPasswordSetting() {
+      const curInput = document.getElementById("settingWebCurrentPwdInput");
+      const newInput = document.getElementById("settingWebNewPwdInput");
+      const cfmInput = document.getElementById("settingWebConfirmPwdInput");
+      const curPwd = curInput ? curInput.value : "";
+      const newPwd = newInput ? newInput.value : "";
+      const cfmPwd = cfmInput ? cfmInput.value : "";
+
+      if (webPasswordEnabledState && !curPwd) {
+        alert("请先输入当前访问密码以验证身份");
+        if (curInput) curInput.focus();
+        return;
+      }
+      if (!newPwd || newPwd.length < 4) {
+        alert("新访问密码长度不能少于 4 位字符");
+        if (newInput) newInput.focus();
+        return;
+      }
+      if (newPwd !== cfmPwd) {
+        alert("两次输入的新访问密码不一致，请检查");
+        if (cfmInput) cfmInput.focus();
+        return;
+      }
+      try {
+        const res = await fetch("/api/web-auth/password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current_password: curPwd, new_password: newPwd })
+        });
+        const d = await res.json();
+        if (!res.ok || !d.success) {
+          alert(d.error || "保存访问密码失败");
+          return;
+        }
+        if (d.session_token) {
+          webSessionToken = d.session_token;
+          try { localStorage.setItem("gyp_web_session", webSessionToken); } catch (_e) {}
+        }
+        if (curInput) curInput.value = "";
+        if (newInput) newInput.value = "";
+        if (cfmInput) cfmInput.value = "";
+        syncWebPasswordSettingUI(true);
+        showToast("🔐 Web 访问密码已生效！");
+      } catch (e) {
+        alert("保存访问密码失败: " + e.message);
+      }
+    }
+
+    async function disableWebPasswordSetting() {
+      const curInput = document.getElementById("settingWebCurrentPwdInput");
+      const curPwd = curInput ? curInput.value : "";
+      if (!curPwd) {
+        alert("请在「当前访问密码」输入框中输入原密码后再关闭密码保护");
+        if (curInput) curInput.focus();
+        return;
+      }
+      if (!confirm("确定要关闭 Web 访问密码保护吗？关闭后局域网内可直接打开管理页面。")) return;
+      try {
+        const res = await fetch("/api/web-auth/password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current_password: curPwd, new_password: "" })
+        });
+        const d = await res.json();
+        if (!res.ok || !d.success) {
+          alert(d.error || "关闭密码保护失败");
+          return;
+        }
+        webSessionToken = "";
+        try { localStorage.removeItem("gyp_web_session"); } catch (_e) {}
+        if (curInput) curInput.value = "";
+        const newInput = document.getElementById("settingWebNewPwdInput");
+        const cfmInput = document.getElementById("settingWebConfirmPwdInput");
+        if (newInput) newInput.value = "";
+        if (cfmInput) cfmInput.value = "";
+        syncWebPasswordSettingUI(false);
+        showToast("🔓 已关闭 Web 访问密码保护");
+      } catch (e) {
+        alert("操作失败: " + e.message);
+      }
+    }
+
+    async function lockCurrentWebSession() {
+      try {
+        await fetch("/api/web-auth/logout", { method: "POST" });
+      } catch (_e) {}
+      webSessionToken = "";
+      try { localStorage.removeItem("gyp_web_session"); } catch (_e) {}
+      showToast("🔒 当前浏览器会话已锁定");
+      showWebAuthLockScreen();
+    }
 
     // ================= GLOBAL ERROR CATCH-ALL & AUTO-RECOVERY =================
     const reportedErrorsSet = new Set();
@@ -5331,7 +5951,6 @@ HTML_PAGE = """<!DOCTYPE html>
       currentView = viewName;
       document.querySelectorAll(".rail-btn").forEach(el => el.classList.remove("active"));
       document.querySelectorAll(".content-view").forEach(el => el.classList.remove("active"));
-      document.getElementById("topTransfersBtn")?.classList.remove("active");
 
       if (viewName === 'files') {
         document.getElementById("navFiles")?.classList.add("active");
@@ -5474,10 +6093,10 @@ HTML_PAGE = """<!DOCTYPE html>
           </td>
           <td>
             <div class="actions-cell" style="justify-content: flex-end; gap: 6px;">
-              <button class="btn-primary btn-sm" onclick="restoreSingleTrash('${item.fileId}', '${escapeHtml(item.fileName)}')" title="还原恢复该文件">
+              <button class="btn-primary btn-sm" onclick="restoreSingleTrash('${item.fileId}', '${escapeJsAttr(item.fileName)}')" title="还原恢复该文件">
                 <span>♻️ 还原</span>
               </button>
-              <button class="btn-danger btn-sm" onclick="deleteSingleTrash('${item.fileId}', '${escapeHtml(item.fileName)}')" title="彻底永久删除该文件">
+              <button class="btn-danger btn-sm" onclick="deleteSingleTrash('${item.fileId}', '${escapeJsAttr(item.fileName)}')" title="彻底永久删除该文件">
                 <span>🗑️ 彻底删除</span>
               </button>
             </div>
@@ -5755,7 +6374,7 @@ HTML_PAGE = """<!DOCTYPE html>
               onchange="onFileCheckboxChange('${item.fileId}', this.checked); this.closest('tr').style.background = this.checked ? 'var(--bg-active)' : '';">
           </td>
           <td>
-            <div class="file-name-cell" onclick="${isDir ? `navigateTo('${item.fileId}', '${escapeHtml(item.fileName)}')` : `promptStartDownload('${item.fileId}', '${escapeHtml(item.fileName)}', 1, ${item.fileSize || 0})`}">
+            <div class="file-name-cell" onclick="${isDir ? `navigateTo('${item.fileId}', '${escapeJsAttr(item.fileName)}')` : `promptStartDownload('${item.fileId}', '${escapeJsAttr(item.fileName)}', 1, ${item.fileSize || 0})`}">
               <span class="file-icon">${icon}</span>
               <span class="file-name-text" title="${escapeHtml(item.fileName)}">${escapeHtml(item.fileName)}</span>
             </div>
@@ -5764,11 +6383,11 @@ HTML_PAGE = """<!DOCTYPE html>
           <td>${formatDate(item.utime || item.ctime)}</td>
           <td style="text-align: right; width: 300px; white-space: nowrap;">
             <div class="actions-cell">
-              ${isDir ? `<button class="btn-secondary btn-sm" onclick="openQuickStrmModal('${item.fileId}', '${escapeHtml(item.fileName)}', true)" title="将该文件夹递归生成为本地 STRM 影视库">🎬 STRM</button>` : ''}
-              ${!isDir && isVideoFile(item.fileName) ? `<button class="btn-secondary btn-sm desktop-only-btn" onclick="openQuickStrmModal('${item.fileId}', '${escapeHtml(item.fileName)}', false)" title="生成该视频的 .strm 流媒体文件">🎬 STRM</button>` : ''}
-              <button class="btn-primary btn-sm" onclick="promptStartDownload('${item.fileId}', '${escapeHtml(item.fileName)}', ${isDir ? 2 : 1}, ${item.fileSize || 0})">⬇️<span class="desktop-text"> 下载到NAS</span><span class="mobile-text"> 下载</span></button>
+              ${isDir ? `<button class="btn-secondary btn-sm" onclick="openQuickStrmModal('${item.fileId}', '${escapeJsAttr(item.fileName)}', true)" title="将该文件夹递归生成为本地 STRM 影视库">🎬 STRM</button>` : ''}
+              ${!isDir && isVideoFile(item.fileName) ? `<button class="btn-secondary btn-sm desktop-only-btn" onclick="openQuickStrmModal('${item.fileId}', '${escapeJsAttr(item.fileName)}', false)" title="生成该视频的 .strm 流媒体文件">🎬 STRM</button>` : ''}
+              <button class="btn-primary btn-sm" onclick="promptStartDownload('${item.fileId}', '${escapeJsAttr(item.fileName)}', ${isDir ? 2 : 1}, ${item.fileSize || 0})">⬇️<span class="desktop-text"> 下载到NAS</span><span class="mobile-text"> 下载</span></button>
               ${!isDir ? `<button class="btn-secondary btn-sm desktop-only-btn" onclick="copyLink('${item.fileId}')">🔗 直链</button>` : ''}
-              <button class="btn-danger btn-sm" onclick="deleteFile('${item.fileId}', '${escapeHtml(item.fileName)}')">🗑️</button>
+              <button class="btn-danger btn-sm" onclick="deleteFile('${item.fileId}', '${escapeJsAttr(item.fileName)}')">🗑️</button>
             </div>
           </td>
         `;
@@ -5798,25 +6417,8 @@ HTML_PAGE = """<!DOCTYPE html>
         currentRawFiles = json.list || [];
         renderFileList();
       } catch (e) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #f87171; padding: 40px;">加载失败: ${e.message}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: #f87171; padding: 40px;">加载失败: ${escapeHtml(e.message)}</td></tr>`;
       }
-    }
-
-function escapeHtml(str) {
-      if (!str) return "";
-      return str.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    }
-
-    function getFileIcon(name) {
-      if (!name) return "📄";
-      const ext = name.split('.').pop().toLowerCase();
-      if (['mp4','mkv','avi','mov','rmvb','wmv','flv'].includes(ext)) return "🎬";
-      if (['mp3','flac','wav','aac','m4a','ogg'].includes(ext)) return "🎵";
-      if (['jpg','jpeg','png','gif','webp','bmp','svg'].includes(ext)) return "🖼️";
-      if (['zip','rar','7z','tar','gz','iso'].includes(ext)) return "📦";
-      if (['pdf','doc','docx','txt','md','xls','xlsx'].includes(ext)) return "📝";
-      if (['torrent'].includes(ext)) return "⚡";
-      return "📄";
     }
 
     function updateBreadcrumbs() {
@@ -5914,9 +6516,10 @@ function escapeHtml(str) {
         if (input) input.focus();
         return;
       }
-      if (/[<>:"/\\|?*]/.test(name)) {
+      const forbiddenChars = '<>:"/|?*' + String.fromCharCode(92);
+      if ([...name].some(ch => forbiddenChars.includes(ch))) {
         if (errEl) {
-          errEl.innerText = '文件夹名称不能包含字符: < > : " / \\ | ? *';
+          errEl.innerText = '文件夹名称不能包含字符: < > : " / ' + String.fromCharCode(92) + ' | ? *';
           errEl.style.display = "block";
         }
         if (input) input.focus();
@@ -6379,7 +6982,7 @@ function escapeHtml(str) {
         if (isLast) {
           html += ` <span style="color: var(--text-dim); margin: 0 4px;">/</span> <span class="crumb-item current" style="font-weight: 600; color: var(--text);">${escapeHtml(parts[i])}</span>`;
         } else {
-          html += ` <span style="color: var(--text-dim); margin: 0 4px;">/</span> <span class="crumb-link" style="color: var(--primary); cursor: pointer;" onclick="loadFolderPickerList('${escapeHtml(p)}')">${escapeHtml(parts[i])}</span>`;
+          html += ` <span style="color: var(--text-dim); margin: 0 4px;">/</span> <span class="crumb-link" style="color: var(--primary); cursor: pointer;" onclick="loadFolderPickerList('${escapeJsAttr(p)}')">${escapeHtml(parts[i])}</span>`;
         }
       }
       el.innerHTML = html;
@@ -6455,13 +7058,13 @@ function escapeHtml(str) {
           div.className = "fs-folder-item" + (isSelected ? " selected" : "");
           div.dataset.path = f.path;
           div.innerHTML = `
-            <div class="fs-folder-left" style="flex: 1; min-width: 0;" onclick="selectFolderPickerItem('${escapeHtml(f.path)}')">
+            <div class="fs-folder-left" style="flex: 1; min-width: 0;" onclick="selectFolderPickerItem('${escapeJsAttr(f.path)}')">
               <span style="font-size: 16px; flex-shrink: 0;">${itemIcon}</span>
               <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: ${f.is_share ? '600' : '400'};" title="${escapeHtml(cleanName)}">${escapeHtml(cleanName)}</span>
             </div>
             <div style="display: flex; gap: 6px; align-items: center; flex-shrink: 0;">
-              <button class="btn-primary btn-sm" style="padding: 3px 8px; font-size: 11.5px;" onclick="event.stopPropagation(); selectFolderPickerItem('${escapeHtml(f.path)}'); confirmFolderPicker();">选择</button>
-              <button class="btn-secondary btn-sm" style="padding: 3px 8px; font-size: 11.5px;" onclick="event.stopPropagation(); loadFolderPickerList('${escapeHtml(f.path)}')">进入 ➔</button>
+              <button class="btn-primary btn-sm" style="padding: 3px 8px; font-size: 11.5px;" onclick="event.stopPropagation(); selectFolderPickerItem('${escapeJsAttr(f.path)}'); confirmFolderPicker();">选择</button>
+              <button class="btn-secondary btn-sm" style="padding: 3px 8px; font-size: 11.5px;" onclick="event.stopPropagation(); loadFolderPickerList('${escapeJsAttr(f.path)}')">进入 ➔</button>
             </div>
           `;
           div.ondblclick = () => {
@@ -6722,6 +7325,12 @@ function escapeHtml(str) {
 
     async function cancelUploadTask(taskId) {
       if (!confirm("确定要取消此上传任务吗？")) return;
+      if (taskId && taskId === currentBrowserFolderUploadId) {
+        browserFolderCancelRequested = true;
+        if (currentBrowserUploadAbortController) {
+          try { currentBrowserUploadAbortController.abort(); } catch (_e) {}
+        }
+      }
       try {
         await fetch("/api/upload/cancel", {
           method: "POST",
@@ -6737,6 +7346,10 @@ function escapeHtml(str) {
 
     async function cancelAllUploads() {
       if (!confirm("确定要取消所有正在进行的上传任务吗？")) return;
+      browserFolderCancelRequested = true;
+      if (currentBrowserUploadAbortController) {
+        try { currentBrowserUploadAbortController.abort(); } catch (_e) {}
+      }
       const list = Object.values(uploadTasksMap).filter(t => t.status === "running" || t.status === "pending" || t.status === "uploading" || t.status === "scanning");
       for (const t of list) {
         try {
@@ -7045,14 +7658,13 @@ function escapeHtml(str) {
         document.getElementById("countOfflineFailed").innerText = failCount;
 
         const badge = document.getElementById("cloudTaskBadge");
-        const mBadge = document.getElementById("mobileCloudTaskBadge");
-        if (runCount > 0) {
-          badge.style.display = "inline-block";
-          badge.innerText = runCount;
-          if (mBadge) { mBadge.style.display = "inline-block"; mBadge.innerText = runCount; }
-        } else {
-          badge.style.display = "none";
-          if (mBadge) mBadge.style.display = "none";
+        if (badge) {
+          if (runCount > 0) {
+            badge.style.display = "inline-block";
+            badge.innerText = runCount;
+          } else {
+            badge.style.display = "none";
+          }
         }
 
         renderOfflineTasks();
@@ -7112,8 +7724,8 @@ function escapeHtml(str) {
               <span class="status-badge ${badgeClass}">${badgeText}</span>
               ${isRunning ? `<button class="btn-secondary btn-sm" onclick="pauseOfflineTask('${t.taskId}')">⏸️ 暂停</button>` : ''}
               ${(isFailed || isPaused) ? `<button class="btn-secondary btn-sm" onclick="retryOfflineTask('${t.taskId}')">▶️ 继续</button>` : ''}
-              ${isDone && t.fileId ? `<button class="btn-primary btn-sm" onclick="promptStartDownload('${t.fileId}', '${escapeHtml(t.fileName)}')">⬇️<span class="desktop-text"> 下载到NAS</span><span class="mobile-text"> 下载</span></button>` : ''}
-              <button class="btn-outline btn-sm" onclick="promptDeleteOfflineTask('${t.taskId}', '${escapeHtml(t.fileName)}')">🗑️ 删除</button>
+              ${isDone && t.fileId ? `<button class="btn-primary btn-sm" onclick="promptStartDownload('${t.fileId}', '${escapeJsAttr(t.fileName)}')">⬇️<span class="desktop-text"> 下载到NAS</span><span class="mobile-text"> 下载</span></button>` : ''}
+              <button class="btn-outline btn-sm" onclick="promptDeleteOfflineTask('${t.taskId}', '${escapeJsAttr(t.fileName)}')">🗑️ 删除</button>
             </div>
           </div>
 
@@ -7242,6 +7854,9 @@ function escapeHtml(str) {
         if (d.version) {
           const vEl = document.getElementById("aboutCurrentVersion");
           if (vEl) vEl.innerText = "v" + d.version;
+        }
+        if (d.web_password_enabled !== undefined) {
+          syncWebPasswordSettingUI(!!d.web_password_enabled);
         }
         if (d.config_path) {
           const pEl = document.getElementById("settingConfigPathNotice");
@@ -7853,7 +8468,7 @@ function escapeHtml(str) {
         const showArrow = !hasLoadedChildren || subChildren.length > 0;
 
         html += `
-          <div class="cloud-tree-node ${isSelected ? 'selected' : ''}" style="padding-left: ${indentPx}px;" onclick="selectCloudTreeNode('${f.fileId}', '${escapeHtml(f.fileName)}', event)">
+          <div class="cloud-tree-node ${isSelected ? 'selected' : ''}" style="padding-left: ${indentPx}px;" onclick="selectCloudTreeNode('${f.fileId}', '${escapeJsAttr(f.fileName)}', event)">
             <div class="cloud-tree-arrow" onclick="event.stopPropagation(); toggleCloudTreeNode('${f.fileId}', event)">
               ${showArrow ? (isExpanded ? '▼' : '▶') : '<span style="display:inline-block;width:12px;"></span>'}
             </div>
@@ -8067,7 +8682,7 @@ function escapeHtml(str) {
                 </div>
               </div>
               <div style="display: flex; gap: 6px; flex-shrink: 0;">
-                <button class="btn-secondary btn-sm" style="padding: 3px 8px; font-size: 11.5px;" onclick="copyStrmUrl('${escapeHtml(item.streamUrl)}')" title="复制 302 播放地址 (可在 PotPlayer/VLC/浏览器测试)">🔗 复制串流</button>
+                <button class="btn-secondary btn-sm" style="padding: 3px 8px; font-size: 11.5px;" onclick="copyStrmUrl('${escapeJsAttr(item.streamUrl)}')" title="复制 302 播放地址 (可在 PotPlayer/VLC/浏览器测试)">🔗 复制串流</button>
               </div>
             `;
             rContainer.appendChild(row);
@@ -8406,18 +9021,6 @@ function escapeHtml(str) {
       }
     }
 
-    function getFileIcon(name) {
-      if (!name) return "📄";
-      const ext = name.split(".").pop().toLowerCase();
-      if (["mp4", "mkv", "avi", "mov", "wmv", "flv", "ts", "m2ts", "iso", "rmvb"].includes(ext)) return "🎬";
-      if (["mp3", "flac", "wav", "aac", "ogg", "m4a", "ape"].includes(ext)) return "🎵";
-      if (["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg"].includes(ext)) return "🖼️";
-      if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].includes(ext)) return "📦";
-      if (["torrent"].includes(ext)) return "📑";
-      if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md"].includes(ext)) return "📄";
-      return "📄";
-    }
-
     // --- NAS Selection Handlers ---
     function handleNasFileChosen(filesOrPath, fileName, fileSize) {
       if (Array.isArray(filesOrPath)) {
@@ -8638,7 +9241,7 @@ function escapeHtml(str) {
         if (isLast) {
           html += ` <span style="color: var(--text-dim); margin: 0 4px;">/</span> <span class="crumb-item current" style="font-weight: 600; color: var(--text);">${escapeHtml(parts[i])}</span>`;
         } else {
-          html += ` <span style="color: var(--text-dim); margin: 0 4px;">/</span> <span class="crumb-link" style="color: var(--primary); cursor: pointer;" onclick="loadNasFilePickerList('${escapeHtml(p)}')">${escapeHtml(parts[i])}</span>`;
+          html += ` <span style="color: var(--text-dim); margin: 0 4px;">/</span> <span class="crumb-link" style="color: var(--primary); cursor: pointer;" onclick="loadNasFilePickerList('${escapeJsAttr(p)}')">${escapeHtml(parts[i])}</span>`;
         }
       }
       el.innerHTML = html;
@@ -8678,11 +9281,11 @@ function escapeHtml(str) {
           div.className = "fs-folder-item";
           div.style.cursor = "pointer";
           div.innerHTML = `
-            <div class="fs-folder-left" style="flex: 1; min-width: 0;" onclick="loadNasFilePickerList('${escapeHtml(f.path)}')">
+            <div class="fs-folder-left" style="flex: 1; min-width: 0;" onclick="loadNasFilePickerList('${escapeJsAttr(f.path)}')">
               <span style="font-size: 16px; flex-shrink: 0;">${itemIcon}</span>
               <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500;" title="${escapeHtml(cleanName)}">${escapeHtml(cleanName)}</span>
             </div>
-            <div style="font-size: 12px; color: var(--primary); flex-shrink: 0; padding-right: 4px;" onclick="loadNasFilePickerList('${escapeHtml(f.path)}')">
+            <div style="font-size: 12px; color: var(--primary); flex-shrink: 0; padding-right: 4px;" onclick="loadNasFilePickerList('${escapeJsAttr(f.path)}')">
               进入 ➔
             </div>
           `;
@@ -8888,6 +9491,9 @@ function escapeHtml(str) {
 
             const xhr = new XMLHttpRequest();
             xhr.open("POST", "/api/upload");
+            if (webSessionToken) {
+              xhr.setRequestHeader("X-Web-Session", webSessionToken);
+            }
             xhr.upload.onprogress = (e) => {
               if (e.lengthComputable) {
                 const pct = Math.floor((e.loaded / e.total) * 100);
@@ -8916,6 +9522,9 @@ function escapeHtml(str) {
                   closeModal("uploadModal");
                   if (currentView === "files") loadFiles(currentParentId);
                 }
+              } else if (xhr.status === 401) {
+                document.getElementById("startUploadBtn").disabled = false;
+                showWebAuthLockScreen("登录状态已过期，请重新解锁");
               } else {
                 alert("上传失败: " + xhr.responseText);
                 document.getElementById("startUploadBtn").disabled = false;
@@ -9010,6 +9619,11 @@ function escapeHtml(str) {
               closeModal("uploadModal");
               if (currentView === "files") loadFiles(currentParentId);
             }, 1000);
+          } else if (data.status === "cancelled") {
+            clearInterval(uploadPollTimer);
+            uploadPollTimer = null;
+            document.getElementById("uploadStatusLabel").innerText = "⏹️ 上传已取消";
+            document.getElementById("startUploadBtn").disabled = false;
           } else if (data.status === "failed") {
             clearInterval(uploadPollTimer);
             uploadPollTimer = null;
@@ -9032,6 +9646,8 @@ function escapeHtml(str) {
     let folderUploadPollTimer = null;
     let isBrowserFolderUploading = false;
     let browserFolderCancelRequested = false;
+    let currentBrowserFolderUploadId = "";
+    let currentBrowserUploadAbortController = null;
 
     function toggleUploadDropdown(e) {
       if (e) e.stopPropagation();
@@ -9313,6 +9929,7 @@ function escapeHtml(str) {
           // 2. Stream files pipeline to NAS (files uploaded and purged one by one)
           isBrowserFolderUploading = true;
           browserFolderCancelRequested = false;
+          currentBrowserFolderUploadId = uploadId;
 
           const toUpload = selectedBrowserFolderData.files.filter(f => !skipSet.has(f.relPath));
 
@@ -9338,18 +9955,35 @@ function escapeHtml(str) {
             document.getElementById("folderUploadProgressBar").style.width = curPct + "%";
             document.getElementById("folderUploadPctLabel").innerText = curPct + "%";
 
+            currentBrowserUploadAbortController = new AbortController();
             try {
               const fRes = await fetch("/api/upload/folder/browser-file", {
                 method: "POST",
-                body: formData
+                body: formData,
+                signal: currentBrowserUploadAbortController.signal
               });
-              if (!fRes.ok) {
+              if (fRes.ok) {
+                try {
+                  const fData = await fRes.json();
+                  if (fData && fData.cancelled) {
+                    browserFolderCancelRequested = true;
+                    break;
+                  }
+                } catch (_e) {}
+              } else {
                 console.warn(`File upload failed: ${item.relPath}`);
               }
             } catch (e) {
+              if (e && e.name === "AbortError") {
+                browserFolderCancelRequested = true;
+                break;
+              }
               console.warn(`File network error: ${item.relPath}`, e);
+            } finally {
+              currentBrowserUploadAbortController = null;
             }
           }
+          currentBrowserFolderUploadId = "";
 
           // 3. Mark finish
           try {
@@ -9801,23 +10435,18 @@ function escapeHtml(str) {
           btn.title = "切换为日间模式";
         }
       }
-      const mBtn = document.getElementById("mobileThemeBtn");
-      if (mBtn) mBtn.innerHTML = (theme === "light" ? "🌙" : "☀️");
-      const mcBtn = document.getElementById("mobileCardThemeBtn");
-      if (mcBtn) mcBtn.innerHTML = (theme === "light" ? "🌙 夜间" : "☀️ 日间");
     }
 
     // Init User & Quota
     async function initUser() {
       try {
         const res = await fetch("/api/user");
+        if (!res.ok) return;
         const data = await res.json();
 
-        isLoggedIn = (data && data.is_logged_in !== false && (data.name || data.nickname));
+        isLoggedIn = !!(data && data.is_logged_in !== false && (data.name || data.nickname));
 
         const actionBtn = document.getElementById("userActionBtn");
-        const mLogoutBtn = document.getElementById("mobileLogoutBtn");
-        const mLoginBtn = document.getElementById("mobileLoginBtn");
         const sLoginBtn = document.getElementById("settingLoginBtn");
         const sLogoutBtn = document.getElementById("settingLogoutBtn");
         const sDesc = document.getElementById("settingAccountDesc");
@@ -9831,13 +10460,8 @@ function escapeHtml(str) {
             actionBtn.className = "btn-outline btn-sm";
           }
 
-          const mName = document.getElementById("mobileUserName");
-          if (mName) mName.innerText = name;
-          const mAvatar = document.getElementById("mobileUserAvatar");
-          if (mAvatar) mAvatar.innerText = name.substring(0, 1).toUpperCase();
-          if (mLogoutBtn) mLogoutBtn.style.display = "inline-flex";
-          if (mLoginBtn) mLoginBtn.style.display = "none";
           if (sDesc) sDesc.innerText = `当前已登录账号【${name}】。可随时切换或退出登录。`;
+          if (sLoginBtn) sLoginBtn.style.display = "none";
           if (sLogoutBtn) sLogoutBtn.style.display = "inline-flex";
 
           if (data.assets) {
@@ -9849,11 +10473,6 @@ function escapeHtml(str) {
             const pct = total > 0 ? Math.min(100, Math.max(0.5, (used / total) * 100)) : 0;
             document.getElementById("quotaFillBar").style.width = pct.toFixed(1) + "%";
 
-            const mQuotaText = document.getElementById("mobileQuotaText");
-            if (mQuotaText) mQuotaText.innerText = `${usedStr} / ${totalStr}`;
-            const mQuotaFill = document.getElementById("mobileQuotaFillBar");
-            if (mQuotaFill) mQuotaFill.style.width = pct.toFixed(1) + "%";
-
             let expireText = "普通用户";
             if (data.assets.vipStatus === 2) {
               expireText = "会员已生效";
@@ -9863,8 +10482,6 @@ function escapeHtml(str) {
               }
             }
             document.getElementById("userVipText").innerText = expireText;
-            const mVip = document.getElementById("mobileUserVip");
-            if (mVip) mVip.innerText = expireText;
           }
         } else {
           document.getElementById("userNameText").innerText = "未登录";
@@ -9877,19 +10494,8 @@ function escapeHtml(str) {
             actionBtn.className = "btn-primary btn-sm";
           }
 
-          const mName = document.getElementById("mobileUserName");
-          if (mName) mName.innerText = "未登录";
-          const mAvatar = document.getElementById("mobileUserAvatar");
-          if (mAvatar) mAvatar.innerText = "👤";
-          const mVip = document.getElementById("mobileUserVip");
-          if (mVip) mVip.innerText = "请登录后使用";
-          const mQuotaText = document.getElementById("mobileQuotaText");
-          if (mQuotaText) mQuotaText.innerText = "-- / --";
-          const mQuotaFill = document.getElementById("mobileQuotaFillBar");
-          if (mQuotaFill) mQuotaFill.style.width = "0%";
-          if (mLogoutBtn) mLogoutBtn.style.display = "none";
-          if (mLoginBtn) mLoginBtn.style.display = "inline-flex";
-          if (sDesc) sDesc.innerText = "当前未登录账号。请点击右侧按钮扫码登录。";
+          if (sDesc) sDesc.innerText = "当前未登录账号。请点击下方按钮扫码登录。";
+          if (sLoginBtn) sLoginBtn.style.display = "inline-flex";
           if (sLogoutBtn) sLogoutBtn.style.display = "none";
         }
       } catch (e) {
@@ -9903,6 +10509,7 @@ function escapeHtml(str) {
     let logSearchKeyword = '';
     let logAutoScroll = true;
     let allLoadedLogs = [];
+    let lastLogMaxId = 0;
     let isLogsLoading = false;
 
     function filterLogsByCategory(cat) {
@@ -9929,13 +10536,47 @@ function escapeHtml(str) {
       if (chk) logAutoScroll = chk.checked;
     }
 
-    async function loadLogs(forceScroll = false) {
-      if (isLogsLoading) return;
+    async function loadLogs(forceScroll = false, incremental = false) {
+      if (isLogsLoading || isWebAuthLocked) return;
       isLogsLoading = true;
+      let needFullReload = false;
       try {
-        const res = await fetch("/api/logs?category=all&level=ALL&limit=600");
+        const useSince = (incremental && lastLogMaxId > 0) ? lastLogMaxId : 0;
+        const limit = useSince > 0 ? 300 : 600;
+        const res = await fetch(`/api/logs?category=all&level=ALL&since_id=${useSince}&limit=${limit}`);
+        if (!res.ok) return;
         const data = await res.json();
-        allLoadedLogs = data.logs || [];
+
+        // Detect service restart or log buffer reset
+        if (useSince > 0 && typeof data.max_id === "number" && data.max_id < lastLogMaxId) {
+          lastLogMaxId = 0;
+          allLoadedLogs = [];
+          needFullReload = true;
+          return;
+        }
+
+        const incoming = data.logs || [];
+        if (useSince > 0) {
+          if (incoming.length > 0) {
+            const existingIds = new Set(allLoadedLogs.map(x => x.id));
+            for (const item of incoming) {
+              if (!existingIds.has(item.id)) {
+                allLoadedLogs.push(item);
+              }
+            }
+            if (allLoadedLogs.length > 1000) {
+              allLoadedLogs = allLoadedLogs.slice(-1000);
+            }
+          }
+        } else {
+          allLoadedLogs = incoming;
+        }
+
+        if (typeof data.max_id === "number") {
+          lastLogMaxId = data.max_id;
+        } else if (allLoadedLogs.length > 0) {
+          lastLogMaxId = allLoadedLogs[allLoadedLogs.length - 1].id || lastLogMaxId;
+        }
 
         // Update category counts
         const cats = data.categories || {};
@@ -9943,17 +10584,24 @@ function escapeHtml(str) {
           const el = document.getElementById(id);
           if (el) el.innerText = val !== undefined ? val : 0;
         };
-        setBadge("logCount-all", cats.all || allLoadedLogs.length);
+        setBadge("logCount-all", cats.all !== undefined ? cats.all : allLoadedLogs.length);
         setBadge("logCount-download", cats.download || 0);
         setBadge("logCount-cloud", cats.cloud || 0);
         setBadge("logCount-strm", cats.strm || 0);
         setBadge("logCount-system", cats.system || 0);
 
+        // Preserve text selection: skip DOM rebuild when incremental poll brought nothing new
+        if (useSince > 0 && incoming.length === 0) {
+          return;
+        }
         renderLogs(forceScroll);
       } catch (e) {
         console.error("Failed to load logs:", e);
       } finally {
         isLogsLoading = false;
+        if (needFullReload) {
+          loadLogs(true, false);
+        }
       }
     }
 
@@ -10006,9 +10654,9 @@ function escapeHtml(str) {
         const detailsHtml = item.details ? `<div class="log-entry-details">${escapeHtml(item.details)}</div>` : '';
         return `
           <div class="log-entry" id="log-item-${item.id}">
-            <span class="log-entry-time">${item.time}</span>
-            <span class="log-entry-cat ${catClass}">${catLabel}</span>
-            <span class="log-entry-level ${lvlClass}">${item.level}</span>
+            <span class="log-entry-time">${escapeHtml(item.time)}</span>
+            <span class="log-entry-cat ${catClass}">${escapeHtml(catLabel)}</span>
+            <span class="log-entry-level ${lvlClass}">${escapeHtml(item.level)}</span>
             <div class="log-entry-msg">
               <div>${escapeHtml(item.message)}</div>
               ${detailsHtml}
@@ -10024,24 +10672,16 @@ function escapeHtml(str) {
       }
     }
 
-    function escapeHtml(str) {
-      if (!str) return '';
-      return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-
     async function confirmClearLogs() {
       if (!confirm("确定要清空当前的系统运行日志吗？")) return;
       try {
         const res = await fetch("/api/logs/clear", { method: "POST" });
         const d = await res.json();
         if (d.success) {
+          lastLogMaxId = 0;
+          allLoadedLogs = [];
           showToast("已清空系统运行日志");
-          loadLogs(true);
+          loadLogs(true, false);
         }
       } catch (e) {
         alert("清空日志失败: " + e.message);
@@ -10049,70 +10689,123 @@ function escapeHtml(str) {
     }
 
     function exportLogs() {
-      window.open("/api/logs/export", "_blank");
+      const url = webSessionToken
+        ? `/api/logs/export?web_session=${encodeURIComponent(webSessionToken)}`
+        : "/api/logs/export";
+      window.open(url, "_blank");
     }
 
-    // Initial load
-    initTheme();
-    initUser();
-    loadFiles();
-    loadSettings();
-    loadCloudTasks();
-    loadStrmView(true);
-    loadLogs(true);
+    async function loadInitialAppData() {
+      hasBootstrappedData = true;
+      await initUser();
+      loadFiles(currentParentId || "");
+      loadSettings();
+      loadCloudTasks();
+      loadStrmView(true);
+      loadLogs(true, false);
+    }
 
-    // Polling timer for active downloads, uploads & STRM sync tasks
-    setInterval(() => {
-      if (currentView === 'transfers') {
-        if (currentTransferType === 'download') {
-          loadTransfers();
-        } else {
-          loadUploadTransfers();
-        }
-      } else {
-        // background poll badge (both downloads and uploads)
-        Promise.all([
-          fetch("/api/transfers").then(r => r.json()).catch(() => ({})),
-          fetch("/api/transfers/uploads").then(r => r.json()).catch(() => ({}))
-        ]).then(([dlTasks, upTasks]) => {
-          localDownloadsMap = dlTasks || {};
-          uploadTasksMap = upTasks || {};
-          const activeDl = Object.values(localDownloadsMap).filter(t => t.status === "downloading" || t.status === "pending" || t.status === "getting_url").length;
-          const activeUp = Object.values(uploadTasksMap).filter(t => t.status === "running" || t.status === "pending" || t.status === "scanning" || t.status === "uploading").length;
-          const totalActive = activeDl + activeUp;
-
-          const badge = document.getElementById("activeDlBadge");
-          const mDlBadge = document.getElementById("mobileActiveDlBadge");
-          if (totalActive > 0) {
-            if (badge) { badge.style.display = "inline-flex"; badge.innerText = totalActive; }
-            if (mDlBadge) { mDlBadge.style.display = "inline-flex"; mDlBadge.innerText = totalActive; }
-          } else {
-            if (badge) badge.style.display = "none";
-            if (mDlBadge) mDlBadge.style.display = "none";
+    async function bootstrapApp() {
+      initTheme();
+      try {
+        const res = await fetch("/api/web-auth/status");
+        if (res.ok) {
+          const st = await res.json();
+          syncWebPasswordSettingUI(!!st.enabled);
+          if (st.enabled && !st.authenticated) {
+            showWebAuthLockScreen();
+            return;
           }
-        }).catch(()=>{});
+        }
+      } catch (e) {
+        console.warn("Web auth status check failed:", e);
       }
+      await loadInitialAppData();
+    }
 
-      if (currentView === 'strm' || strmState.running) {
-        loadStrmView(false);
-      }
+    bootstrapApp();
 
-      if (currentView === 'logs') {
-        loadLogs(false);
+    // Adaptive polling timer for active downloads, uploads, STRM sync & incremental logs
+    let isPollInFlight = false;
+    let idleTransferPollTick = 0;
+    let lastKnownActiveTransfers = 0;
+
+    setInterval(async () => {
+      if (isWebAuthLocked || !hasBootstrappedData || document.hidden || isPollInFlight) return;
+      isPollInFlight = true;
+      try {
+        if (currentView === 'transfers') {
+          if (currentTransferType === 'download') {
+            await loadTransfers();
+          } else {
+            await loadUploadTransfers();
+          }
+        } else {
+          idleTransferPollTick = (idleTransferPollTick + 1) % 4;
+          if (lastKnownActiveTransfers > 0 || idleTransferPollTick === 0) {
+            const [dlTasks, upTasks] = await Promise.all([
+              fetch("/api/transfers").then(r => r.ok ? r.json() : {}).catch(() => ({})),
+              fetch("/api/transfers/uploads").then(r => r.ok ? r.json() : {}).catch(() => ({}))
+            ]);
+            localDownloadsMap = dlTasks || {};
+            uploadTasksMap = upTasks || {};
+            const activeDl = Object.values(localDownloadsMap).filter(t => t.status === "downloading" || t.status === "pending" || t.status === "getting_url").length;
+            const activeUp = Object.values(uploadTasksMap).filter(t => t.status === "running" || t.status === "pending" || t.status === "scanning" || t.status === "uploading").length;
+            lastKnownActiveTransfers = activeDl + activeUp;
+
+            const badge = document.getElementById("activeDlBadge");
+            if (badge) {
+              if (lastKnownActiveTransfers > 0) {
+                badge.style.display = "inline-flex";
+                badge.innerText = lastKnownActiveTransfers;
+              } else {
+                badge.style.display = "none";
+              }
+            }
+          }
+        }
+
+        if (currentView === 'strm' || strmState.running) {
+          await loadStrmView(false);
+        }
+
+        if (currentView === 'logs') {
+          await loadLogs(false, true);
+        }
+      } catch (_e) {
+      } finally {
+        isPollInFlight = false;
       }
     }, 1500);
 
     setInterval(() => {
+      if (isWebAuthLocked || !hasBootstrappedData || document.hidden) return;
       if (currentView === 'offline') {
         loadCloudTasks();
       }
     }, 5000);
 
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && !isWebAuthLocked && hasBootstrappedData) {
+        if (currentView === 'transfers') {
+          if (currentTransferType === 'download') loadTransfers();
+          else loadUploadTransfers();
+        } else if (currentView === 'logs') {
+          loadLogs(false, true);
+        } else if (currentView === 'strm') {
+          loadStrmView(false);
+        } else if (currentView === 'offline') {
+          loadCloudTasks();
+        }
+      }
+    });
+
     // Desktop Keyboard Ergonomics
     window.addEventListener('keydown', (e) => {
-      // Esc to close the top-most open modal
+      // Esc to close the top-most open modal (lock screen webAuthModal is non-dismissible)
       if (e.key === 'Escape') {
         const openModals = Array.from(document.querySelectorAll('.modal-backdrop')).filter(m => {
+          if (m.id === 'webAuthModal') return false;
           return m.style.display === 'flex' || window.getComputedStyle(m).display === 'flex';
         });
         if (openModals.length > 0) {
@@ -10210,6 +10903,7 @@ class MultipartStreamReader:
     def parse(self, out_file):
         fields = {}
         filename = "upload.tmp"
+        has_file = False
 
         while True:
             line = self.read_line()
@@ -10231,6 +10925,7 @@ class MultipartStreamReader:
 
                 cd = part_headers.get('content-disposition', '')
                 if 'filename=' in cd:
+                    has_file = True
                     fn_match = re.search(r'filename="?([^";\r\n]+)"?', cd)
                     if fn_match:
                         raw_fn = fn_match.group(1).strip().replace('\\', '/')
@@ -10254,22 +10949,58 @@ class MultipartStreamReader:
             if not drain:
                 break
 
-        return fields, filename
+        return fields, filename, has_file
+
+
+def _extract_multipart_boundary(content_type: str) -> bytes:
+    """Safely extract multipart boundary bytes, stripping quotes and trailing parameters."""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type or "", re.I)
+    if not m:
+        raise ValueError("Invalid multipart boundary")
+    b_str = (m.group(1) or m.group(2) or "").strip()
+    if not b_str:
+        raise ValueError("Empty multipart boundary")
+    return b_str.encode("utf-8")
+
+
+class GracefulThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+_ACTIVE_HTTP_SERVER: GracefulThreadingHTTPServer = None
 
 
 class RequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60
     app: GuangyapanApp = None
 
-    def _send_json(self, data, code=200):
+    def _send_json(self, data, code=200, extra_headers=None, allow_cors=False):
         try:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            if allow_cors:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            if extra_headers:
+                for hk, hv in extra_headers:
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_empty(self, code=200, extra_headers=None):
+        try:
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            if extra_headers:
+                for hk, hv in extra_headers:
+                    self.send_header(hk, hv)
+            self.end_headers()
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -10287,6 +11018,60 @@ class RequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _extract_web_session_token(self, query: dict = None) -> str:
+        hdr_tok = (self.headers.get("X-Web-Session") or "").strip()
+        if hdr_tok:
+            return hdr_tok
+        cookie_hdr = self.headers.get("Cookie")
+        if cookie_hdr:
+            try:
+                c = SimpleCookie()
+                c.load(cookie_hdr)
+                if "gyp_web_session" in c:
+                    val = c["gyp_web_session"].value.strip()
+                    if val:
+                        return val
+            except Exception:
+                pass
+        if query and "web_session" in query:
+            q_tok = (query.get("web_session", [""])[0] or "").strip()
+            if q_tok:
+                return q_tok
+        return ""
+
+    def _require_web_auth(self, path: str, query: dict = None, is_post: bool = False, content_length: int = 0) -> bool:
+        if not self.app.is_web_password_enabled():
+            return True
+        tok = self._extract_web_session_token(query)
+        if self.app.verify_web_session_token(tok):
+            return True
+        if is_post and content_length > 0:
+            if content_length <= 65536:
+                try:
+                    self.rfile.read(content_length)
+                except Exception:
+                    self.close_connection = True
+            else:
+                self.close_connection = True
+        self._send_json({"error": "需要验证 Web 访问密码", "web_auth_required": True}, 401)
+        return False
+
+    def _read_json_body(self, max_bytes: int = 10 * 1024 * 1024):
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            content_length = 0
+        if content_length <= 0:
+            return {}
+        if content_length > max_bytes:
+            self.close_connection = True
+            raise ValueError(f"JSON 请求体超出限制 ({content_length} bytes)")
+        raw = self.rfile.read(content_length)
+        if not raw:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+
     def _handle_strm_stream(self, path: str, query: dict, is_head: bool = False):
         """Handle STRM playback requests via 302 redirect (default) or HTTP range proxy."""
         file_id = ""
@@ -10298,7 +11083,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             file_id = (query.get("fileId", [""])[0] or "").strip()
 
         if not file_id:
-            self.send_error(400, "Missing fileId for STRM stream")
+            self._send_json({"error": "Missing fileId for STRM stream"}, 400, allow_cors=True)
             return
 
         use_proxy = (query.get("proxy", ["0"])[0] in ("1", "true")) or bool(self.app.strm_config.get("use_proxy", False))
@@ -10308,16 +11093,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.app.log("INFO", "strm", f"🎬 STRM 媒体播放请求: FileID={file_id}", f"来源IP: {client_ip} | 模式: {'Proxy代理' if use_proxy else '302重定向'}")
         except Exception as e:
             self.app.log("ERROR", "strm", f"❌ STRM 获取直链失败: FileID={file_id}", f"错误: {e}")
-            self.send_error(502, f"Failed to resolve Guangyapan signed URL: {e}")
+            self._send_json({"error": f"Failed to resolve Guangyapan signed URL: {e}"}, 502, allow_cors=True)
             return
 
         if not use_proxy:
-            self.send_response(302)
-            self.send_header("Location", signed_url)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._send_empty(302, extra_headers=[
+                ("Location", signed_url),
+                ("Access-Control-Allow-Origin", "*"),
+                ("Cache-Control", "no-cache"),
+            ])
             return
 
         # Optional proxy streaming mode with Range support
@@ -10326,12 +11110,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             req_headers["Range"] = self.headers["Range"]
         try:
             req = urllib.request.Request(signed_url, headers=req_headers, method="HEAD" if is_head else "GET")
-            with urllib.request.urlopen(req, timeout=15) as up_resp:
+            with urllib.request.urlopen(req, timeout=20) as up_resp:
                 self.send_response(up_resp.status)
+                sent_cl = False
                 for h_name in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"):
                     val = up_resp.headers.get(h_name)
                     if val:
+                        if h_name.lower() == "content-length":
+                            sent_cl = True
                         self.send_header(h_name, val)
+                if not sent_cl and is_head:
+                    self.send_header("Content-Length", "0")
+                elif not sent_cl and not is_head:
+                    self.close_connection = True
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if not is_head:
@@ -10343,11 +11134,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except urllib.error.HTTPError as he:
-            self.send_response(he.code)
-            self.end_headers()
+            self._send_empty(he.code, extra_headers=[("Access-Control-Allow-Origin", "*")])
         except Exception as e:
+            self.close_connection = True
             try:
-                self.send_error(502, f"STRM Proxy Error: {e}")
+                self._send_json({"error": f"STRM Proxy Error: {e}"}, 502, allow_cors=True)
             except Exception:
                 pass
 
@@ -10364,15 +11155,18 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif path.startswith("/strm/") or path == "/api/strm/stream":
             self._handle_strm_stream(path, query, is_head=True)
         else:
-            self.send_response(200)
-            self.end_headers()
+            self._send_empty(200)
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        extra = [
+            ("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS"),
+            ("Access-Control-Allow-Headers", "Content-Type, Range, X-Web-Session"),
+        ]
+        if path.startswith("/strm/") or path == "/api/strm/stream":
+            extra.append(("Access-Control-Allow-Origin", "*"))
+        self._send_empty(200, extra_headers=extra)
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -10404,7 +11198,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         return
                     except Exception:
                         pass
-            self.send_error(404, "qrcode.min.js not found")
+            self._send_json({"error": "qrcode.min.js not found"}, 404)
             return
 
         elif path in ("/empty.png", "/brand_guangya_txt.svg", "/brand_logo_text.png"):
@@ -10432,7 +11226,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         return
                     except Exception:
                         pass
-            self.send_error(404, f"{filename} Not Found")
+            self._send_json({"error": f"{filename} Not Found"}, 404)
             return
 
         elif path in ("/icon.png", "/icon-256.png"):
@@ -10459,7 +11253,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         return
                     except Exception:
                         pass
-            self.send_error(404, "Icon Not Found")
+            self._send_json({"error": "Icon Not Found"}, 404)
             return
 
         elif path == "/favicon.ico":
@@ -10484,10 +11278,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                         return
                     except Exception:
                         pass
-            self.send_error(404, "Favicon Not Found")
+            self._send_json({"error": "Favicon Not Found"}, 404)
             return
 
-        elif path == "/api/user":
+        elif path.startswith("/strm/") or path == "/api/strm/stream":
+            self._handle_strm_stream(path, query, is_head=False)
+            return
+
+        elif path == "/api/web-auth/status":
+            tok = self._extract_web_session_token(query)
+            enabled = self.app.is_web_password_enabled()
+            self._send_json({
+                "enabled": enabled,
+                "authenticated": self.app.verify_web_session_token(tok) if enabled else True
+            })
+            return
+
+        # Enforce Web Access Password for all management /api/* routes
+        if not self._require_web_auth(path, query=query):
+            return
+
+        if path == "/api/user":
             try:
                 user = self.app.client.get_user_profile()
                 try:
@@ -10535,6 +11346,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             try:
                 res = self.app.client.list_cloud_tasks(page=0, page_size=100)
                 try:
+                    self.app._last_offline_poll_ts = time.time()
                     self.app.check_offline_tasks_for_strm(res.get("list") or [])
                 except Exception:
                     pass
@@ -10542,23 +11354,21 @@ class RequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"error": str(e)}, 500)
 
-        elif path.startswith("/strm/") or path == "/api/strm/stream":
-            self._handle_strm_stream(path, query, is_head=False)
-            return
-
         elif path in ("/api/strm/config", "/api/strm/status"):
             self._send_json(self.app.get_strm_status_payload())
             return
 
         elif path == "/api/transfers":
-            self._send_json(self.app.downloads)
+            self._send_json(self.app.get_downloads_snapshot())
 
         elif path == "/api/settings":
             self._send_json({
                 "download_dir": self.app.download_dir,
                 "max_concurrent_downloads": self.app.max_concurrent_downloads,
+                "max_concurrent_uploads": self.app.max_concurrent_uploads,
                 "file_page_size": self.app.file_page_size,
                 "use_aria2": self.app.downloader.use_aria2,
+                "web_password_enabled": self.app.is_web_password_enabled(),
                 "config_path": getattr(self.app.client, "config_path", ""),
                 "version": APP_VERSION,
                 "github_url": GITHUB_REPO_URL
@@ -10592,9 +11402,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/version/check":
             force_refresh = query.get("force", ["0"])[0] in ("1", "true")
             now = time.time()
-            if not force_refresh and _VERSION_CACHE["data"] and (now - _VERSION_CACHE["last_check"] < 300):
-                self._send_json(_VERSION_CACHE["data"])
-                return
+            with _VERSION_CACHE_LOCK:
+                cached_data = _VERSION_CACHE["data"]
+                cached_ts = _VERSION_CACHE["last_check"]
+                ttl = 15 if (cached_data and cached_data.get("error")) else 300
+                if not force_refresh and cached_data and (now - cached_ts < ttl):
+                    self._send_json(cached_data)
+                    return
 
             curr_v = APP_VERSION
             result = {
@@ -10626,10 +11440,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                         result["published_at"] = data.get("published_at", "")
 
                         def parse_version(v_str):
-                            parts = []
-                            for p in re.findall(r"\d+", v_str):
-                                parts.append(int(p))
-                            return tuple(parts)
+                            return tuple(int(p) for p in re.findall(r"\d+", v_str))
 
                         if parse_version(tag) > parse_version(curr_v):
                             result["has_update"] = True
@@ -10637,31 +11448,27 @@ class RequestHandler(BaseHTTPRequestHandler):
                 result["error"] = str(e)
                 result["error_hint"] = "无法连接 GitHub API 或仓库为私有，请直接访问 GitHub Releases 页面查看最新发布包"
 
-            _VERSION_CACHE["last_check"] = now
-            _VERSION_CACHE["data"] = result
+            with _VERSION_CACHE_LOCK:
+                _VERSION_CACHE["last_check"] = now
+                _VERSION_CACHE["data"] = result
             self._send_json(result)
 
         elif path == "/api/fs/browse":
             target_path = query.get("path", [""])[0].strip()
             include_files = query.get("includeFiles", ["0"])[0].lower() in ("1", "true", "yes")
-            # If path is empty, return all user shared folders and storage volumes dynamically
             if not target_path:
                 folders = []
-                # 1. Collect all user shared folders across all storage volumes
                 shared_folders = get_fnos_user_shares()
                 folders.extend(shared_folders)
 
-                # 2. Add raw volume mounts
                 vols = get_fnos_storage_volumes()
                 for vpath in vols:
-                    v_name = os.path.basename(vpath)
                     folders.append({
                         "name": f"💽 存储卷根目录 ({vpath})",
                         "path": vpath,
                         "is_volume": True
                     })
 
-                # Non-fnOS fallback (local test / container)
                 if not folders:
                     home = os.path.expanduser("~").replace("\\", "/")
                     folders.append({"name": f"🏠 用户主目录 ({home})", "path": home})
@@ -10728,7 +11535,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             upload_id = query.get("uploadId", [""])[0].strip()
             task = None
             with self.app.upload_lock:
-                task = self.app.upload_tasks.get(upload_id)
+                ut = self.app.upload_tasks.get(upload_id)
+                if ut:
+                    task = {k: v for k, v in ut.items() if not k.startswith("_")}
             if not task:
                 with self.app.folder_upload_lock:
                     ft = self.app.folder_upload_tasks.get(upload_id)
@@ -10745,7 +11554,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/fs/check-file":
             target_dir = query.get("targetDir", [""])[0].strip() or self.app.download_dir
-            file_name = query.get("fileName", [""])[0].strip()
+            file_name = sanitize_fs_name(query.get("fileName", [""])[0].strip())
             full_path = os.path.join(target_dir, file_name)
             exists = os.path.exists(full_path)
             suggested_name = file_name
@@ -10765,272 +11574,319 @@ class RequestHandler(BaseHTTPRequestHandler):
             })
 
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send_json({"error": "Not Found"}, 404)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        content_length = int(self.headers.get("Content-Length", 0))
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            content_length = 0
 
-        if path == "/api/auth/device-code":
-            res = self.app.client.create_device_authorization()
-            self._send_json(res)
-            return
-
-        elif path == "/api/auth/poll-login":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            device_code = body.get("device_code", "")
-            res = self.app.client.poll_device_token(device_code)
-            if res.get("status") == "success":
-                self.app.log("SUCCESS", "system", "🔑 用户扫码授权成功登录网盘")
-            self._send_json(res)
-            return
-
-        elif path == "/api/auth/send-sms":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            phone = str(body.get("phone", "")).strip()
-            phone_prefix = str(body.get("phone_prefix", "+86")).strip() or "+86"
-            res = self.app.client.send_sms_code(phone, phone_prefix=phone_prefix)
-            if res.get("status") == "success":
-                masked = phone[:3] + "****" + phone[-4:] if len(phone) >= 7 else phone
-                self.app.log("INFO", "system", f"📲 已向手机号 {masked} 发送登录短信验证码")
-            else:
-                self.app.log("WARN", "system", "❌ 发送短信验证码失败", f"原因: {res.get('message')}")
-            self._send_json(res)
-            return
-
-        elif path == "/api/auth/sms-login":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            phone = str(body.get("phone", "")).strip()
-            verification_code = str(body.get("verification_code", "")).strip()
-            verification_id = str(body.get("verification_id", "")).strip()
-            is_user = bool(body.get("is_user", True))
-            phone_prefix = str(body.get("phone_prefix", "+86")).strip() or "+86"
-            res = self.app.client.login_with_sms_code(
-                phone=phone,
-                verification_code=verification_code,
-                verification_id=verification_id,
-                is_user=is_user,
-                phone_prefix=phone_prefix
-            )
-            if res.get("status") == "success":
-                masked = phone[:3] + "****" + phone[-4:] if len(phone) >= 7 else phone
-                self.app.log("SUCCESS", "system", f"🔑 用户通过手机号 ({masked}) 短信验证码成功登录网盘")
-            else:
-                self.app.log("WARN", "system", "❌ 用户手机验证码登录失败", f"错误: {res.get('message')}")
-            self._send_json(res)
-            return
-
-        elif path == "/api/auth/token-login":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            res = self.app.client.login_with_tokens(body.get("access_token", ""), body.get("refresh_token", ""))
-            if res.get("status") == "success" or res.get("code") == 0:
-                self.app.log("SUCCESS", "system", "🔑 用户使用 Token 成功登录网盘")
-            else:
-                self.app.log("WARN", "system", "❌ 用户 Token 登录失败", f"错误: {res.get('message') or res.get('msg')}")
-            self._send_json(res)
-            return
-
-        elif path == "/api/auth/logout":
-            self.app.client.logout()
-            self.app.log("INFO", "system", "🚪 用户退出网盘账号登录")
-            self._send_json({"code": 0, "msg": "已退出登录"})
-            return
-
-        elif path == "/api/logs/clear":
-            self.app.logger.clear()
-            self._send_json({"success": True})
-            return
-
-        elif path == "/api/logs/report":
+        if path == "/api/web-auth/login":
             try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                body = self._read_json_body()
+                client_ip = self.client_address[0] if hasattr(self, "client_address") and self.client_address else "unknown"
+                res = self.app.login_web_password(body.get("password", ""), client_ip=client_ip)
+                if res.get("success"):
+                    tok = res.get("session_token", "")
+                    extra = []
+                    if tok:
+                        extra.append(("Set-Cookie", f"gyp_web_session={tok}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"))
+                    self._send_json(res, 200, extra_headers=extra)
+                else:
+                    self._send_json(res, int(res.get("code", 401)))
+            except Exception as e:
+                self._send_json({"success": False, "error": str(e)}, 400)
+            return
+
+        elif path == "/api/web-auth/logout":
+            tok = self._extract_web_session_token(query)
+            if tok:
+                self.app.revoke_web_session_token(tok)
+            if content_length > 0 and content_length <= 65536:
+                try:
+                    self.rfile.read(content_length)
+                except Exception:
+                    pass
+            self._send_json(
+                {"success": True},
+                200,
+                extra_headers=[("Set-Cookie", "gyp_web_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")]
+            )
+            return
+
+        # Enforce Web Access Password for all management POST routes
+        if not self._require_web_auth(path, query=query, is_post=True, content_length=content_length):
+            return
+
+        try:
+            if path == "/api/web-auth/password":
+                body = self._read_json_body()
+                res = self.app.update_web_password(
+                    new_password=body.get("new_password", ""),
+                    current_password=body.get("current_password", "")
+                )
+                if res.get("success"):
+                    extra = []
+                    if res.get("enabled") and res.get("session_token"):
+                        tok = res["session_token"]
+                        extra.append(("Set-Cookie", f"gyp_web_session={tok}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"))
+                    else:
+                        extra.append(("Set-Cookie", "gyp_web_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"))
+                    self._send_json(res, 200, extra_headers=extra)
+                else:
+                    self._send_json(res, int(res.get("code", 400)))
+                return
+
+            elif path == "/api/auth/device-code":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
+                res = self.app.client.create_device_authorization()
+                self._send_json(res)
+                return
+
+            elif path == "/api/auth/poll-login":
+                body = self._read_json_body()
+                device_code = body.get("device_code", "")
+                res = self.app.client.poll_device_token(device_code)
+                if res.get("status") == "success":
+                    self.app.log("SUCCESS", "system", "🔑 用户扫码授权成功登录网盘")
+                self._send_json(res)
+                return
+
+            elif path == "/api/auth/send-sms":
+                body = self._read_json_body()
+                phone = str(body.get("phone", "")).strip()
+                phone_prefix = str(body.get("phone_prefix", "+86")).strip() or "+86"
+                res = self.app.client.send_sms_code(phone, phone_prefix=phone_prefix)
+                if res.get("status") == "success":
+                    masked = phone[:3] + "****" + phone[-4:] if len(phone) >= 7 else phone
+                    self.app.log("INFO", "system", f"📲 已向手机号 {masked} 发送登录短信验证码")
+                else:
+                    self.app.log("WARN", "system", "❌ 发送短信验证码失败", f"原因: {res.get('error') or res.get('message')}")
+                self._send_json(res)
+                return
+
+            elif path == "/api/auth/sms-login":
+                body = self._read_json_body()
+                phone = str(body.get("phone", "")).strip()
+                verification_code = str(body.get("verification_code", "")).strip()
+                verification_id = str(body.get("verification_id", "")).strip()
+                is_user = bool(body.get("is_user", True))
+                phone_prefix = str(body.get("phone_prefix", "+86")).strip() or "+86"
+                res = self.app.client.login_with_sms_code(
+                    phone=phone,
+                    verification_code=verification_code,
+                    verification_id=verification_id,
+                    is_user=is_user,
+                    phone_prefix=phone_prefix
+                )
+                if res.get("status") == "success":
+                    masked = phone[:3] + "****" + phone[-4:] if len(phone) >= 7 else phone
+                    self.app.log("SUCCESS", "system", f"🔑 用户通过手机号 ({masked}) 短信验证码成功登录网盘")
+                else:
+                    self.app.log("WARN", "system", "❌ 用户手机验证码登录失败", f"错误: {res.get('error') or res.get('message')}")
+                self._send_json(res)
+                return
+
+            elif path == "/api/auth/token-login":
+                body = self._read_json_body()
+                res = self.app.client.login_with_tokens(body.get("access_token", ""), body.get("refresh_token", ""))
+                if res.get("status") == "success" or res.get("code") == 0:
+                    self.app.log("SUCCESS", "system", "🔑 用户使用 Token 成功登录网盘")
+                else:
+                    self.app.log("WARN", "system", "❌ 用户 Token 登录失败", f"错误: {res.get('error') or res.get('message') or res.get('msg')}")
+                self._send_json(res)
+                return
+
+            elif path == "/api/auth/logout":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
+                self.app.client.logout()
+                self.app.log("INFO", "system", "🚪 用户退出网盘账号登录")
+                self._send_json({"code": 0, "msg": "已退出登录"})
+                return
+
+            elif path == "/api/logs/clear":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
+                self.app.logger.clear()
+                self._send_json({"success": True})
+                return
+
+            elif path == "/api/logs/report":
+                body = self._read_json_body()
                 cat = body.get("category", "system")
                 lvl = body.get("level", "ERROR").upper()
                 msg = body.get("message", "前端运行异常")
                 det = body.get("details", "")
                 self.app.log(lvl, cat, f"🌐 [Web 前端] {msg}", det)
                 self._send_json({"ok": True})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-            return
-
-        elif path == "/api/settings":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            if "download_dir" in body and body["download_dir"]:
-                self.app.set_download_dir(body["download_dir"])
-            if "max_concurrent_downloads" in body:
-                self.app.set_max_concurrent_downloads(body["max_concurrent_downloads"])
-            if "file_page_size" in body:
-                self.app.set_file_page_size(body["file_page_size"])
-            self._send_json({
-                "success": True,
-                "download_dir": self.app.download_dir,
-                "max_concurrent_downloads": self.app.max_concurrent_downloads,
-                "file_page_size": self.app.file_page_size
-            })
-
-        elif path == "/api/strm/config":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            cfg = self.app.save_strm_config(body)
-            self._send_json({"success": True, "config": cfg})
-
-        elif path == "/api/strm/sync":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            res = self.app.start_strm_sync_task(
-                cloud_parent_id=body.get("cloudParentId"),
-                cloud_folder_path=body.get("cloudFolderPath"),
-                output_dir=body.get("outputDir"),
-                single_file=body.get("singleFile"),
-                keep_root_folder=bool(body.get("keepRootFolder", False)),
-                download_subtitles=body.get("downloadSubtitles"),
-                reason=body.get("reason") or "手动触发"
-            )
-            self._send_json(res)
-
-        elif path == "/api/strm/cancel":
-            self.app.cancel_strm_sync()
-            self._send_json({"success": True})
-
-        elif path == "/api/strm/clear-cache":
-            cleared = self.app.clear_strm_cache()
-            self._send_json({"success": True, "cleared": cleared})
-
-        elif path == "/api/fs/mkdir":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            new_path = body.get("path", "").strip()
-            if not new_path:
-                self._send_json({"error": "Empty path"}, 400)
                 return
-            try:
-                os.makedirs(new_path, exist_ok=True)
-                fix_permissions(new_path)
-                self._send_json({"success": True, "path": new_path})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
 
-        elif path == "/api/download-task":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            task_id = self.app.start_download_task(
-                body["fileId"],
-                body["fileName"],
-                body.get("targetDir"),
-                file_size=int(body.get("fileSize") or 0)
-            )
-            self._send_json({"taskId": task_id})
+            elif path == "/api/settings":
+                body = self._read_json_body()
+                if "download_dir" in body and body["download_dir"]:
+                    self.app.set_download_dir(body["download_dir"])
+                if "max_concurrent_downloads" in body:
+                    self.app.set_max_concurrent_downloads(body["max_concurrent_downloads"])
+                if "file_page_size" in body:
+                    self.app.set_file_page_size(body["file_page_size"])
+                self._send_json({
+                    "success": True,
+                    "download_dir": self.app.download_dir,
+                    "max_concurrent_downloads": self.app.max_concurrent_downloads,
+                    "file_page_size": self.app.file_page_size
+                })
+                return
 
-        elif path == "/api/batch-download-task":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            res = self.app.start_batch_download_tasks(
-                items=body.get("items") or [],
-                target_dir=body.get("targetDir"),
-                conflict_policy=body.get("conflictPolicy") or "overwrite"
-            )
-            self._send_json(res)
+            elif path == "/api/strm/config":
+                body = self._read_json_body()
+                cfg = self.app.save_strm_config(body)
+                self._send_json({"success": True, "config": cfg})
+                return
 
-        elif path == "/api/transfers/cancel":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            self.app.cancel_download_task(body.get("taskId", ""))
-            self._send_json({"success": True})
+            elif path == "/api/strm/sync":
+                body = self._read_json_body()
+                res = self.app.start_strm_sync_task(
+                    cloud_parent_id=body.get("cloudParentId"),
+                    cloud_folder_path=body.get("cloudFolderPath"),
+                    output_dir=body.get("outputDir"),
+                    single_file=body.get("singleFile"),
+                    keep_root_folder=bool(body.get("keepRootFolder", False)),
+                    download_subtitles=body.get("downloadSubtitles"),
+                    reason=body.get("reason") or "手动触发"
+                )
+                self._send_json(res)
+                return
 
-        elif path == "/api/transfers/cancel-all":
-            count = self.app.cancel_all_downloads()
-            self._send_json({"success": True, "cancelled": count})
+            elif path == "/api/strm/cancel":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
+                self.app.cancel_strm_sync()
+                self._send_json({"success": True})
+                return
 
-        elif path == "/api/transfers/retry":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            ok = self.app.retry_download_task(body.get("taskId", ""))
-            self._send_json({"success": ok})
+            elif path == "/api/strm/clear-cache":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
+                cleared = self.app.clear_strm_cache()
+                self._send_json({"success": True, "cleared": cleared})
+                return
 
-        elif path == "/api/transfers/delete":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            res = self.app.delete_download_task(
-                body.get("taskId", ""),
-                delete_file=bool(body.get("deleteFile", False))
-            )
-            self._send_json({"success": True, **res})
-
-        elif path == "/api/transfers/clear-completed":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
-            res = self.app.clear_completed_tasks(
-                delete_file=bool(body.get("deleteFile", False))
-            )
-            self._send_json({"success": True, **res})
-
-        elif path == "/api/cloud-add/resolve":
-            content_type = self.headers.get("Content-Type", "")
-            if "multipart/form-data" in content_type:
-                # Torrent file upload
-                raw_data = self.rfile.read(content_length)
-                boundary = content_type.split("boundary=")[1].encode("utf-8")
-                parts = raw_data.split(b"--" + boundary)
-                torrent_bytes = None
-                filename = "task.torrent"
-                for p in parts:
-                    if b'name="torrent"' in p:
-                        header_end = p.find(b"\r\n\r\n")
-                        if header_end != -1:
-                            torrent_bytes = p[header_end + 4 : -2]
-                            if b'filename="' in p:
-                                try:
-                                    fn_part = p.split(b'filename="')[1].split(b'"')[0]
-                                    filename = fn_part.decode("utf-8", errors="ignore")
-                                except Exception:
-                                    pass
-                if not torrent_bytes:
-                    self._send_json({"error": "未找到 .torrent 种子文件"}, 400)
+            elif path == "/api/fs/mkdir":
+                body = self._read_json_body()
+                new_path = body.get("path", "").strip()
+                if not new_path:
+                    self._send_json({"error": "Empty path"}, 400)
                     return
                 try:
-                    resolved = self.app.client.resolve_torrent(torrent_bytes, filename=filename)
-                    bt_info = resolved.get("btResInfo", {})
-                    info_hash = bt_info.get("infoHash", "")
-                    magnet_url = f"magnet:?xt=urn:btih:{info_hash}" if info_hash else ""
-                    subfiles = bt_info.get("subfiles", [])
-                    exclude_indices = set(bt_info.get("excludeIndices", []))
-
-                    files = []
-                    for sf in subfiles:
-                        idx = sf.get("fileIndex", 0)
-                        size = sf.get("fileSize", 0)
-                        files.append({
-                            "fileIndex": idx,
-                            "fileName": sf.get("fileName") or sf.get("path") or f"file_{idx}",
-                            "fileSize": size,
-                            "formattedSize": format_size(size),
-                            "selected": (idx not in exclude_indices) if subfiles else True
-                        })
-
-                    title = bt_info.get("fileName") or bt_info.get("title") or filename
-                    total_size = bt_info.get("fileSize", sum(f["fileSize"] for f in files))
-
-                    self._send_json({
-                        "success": True,
-                        "type": "bt",
-                        "title": title,
-                        "totalSize": total_size,
-                        "formattedTotalSize": format_size(total_size),
-                        "url": magnet_url,
-                        "hasSubfiles": bool(subfiles),
-                        "files": files
-                    })
+                    os.makedirs(new_path, exist_ok=True)
+                    fix_permissions(new_path)
+                    self._send_json({"success": True, "path": new_path})
                 except Exception as e:
-                    self._send_json({"error": f"解析种子失败: {str(e)}"}, 500)
-            else:
-                # JSON with url (magnet or http/https)
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                url = (body.get("url") or "").strip()
-                if not url:
-                    self._send_json({"error": "URL 不能为空"}, 400)
-                    return
-                try:
-                    resolved = self.app.client.resolve_res(url)
-                    bt_info = resolved.get("btResInfo")
-                    url_info = resolved.get("urlResInfo")
+                    self._send_json({"error": str(e)}, 500)
+                return
 
-                    if bt_info:
+            elif path == "/api/download-task":
+                body = self._read_json_body()
+                fid = str(body.get("fileId") or "").strip()
+                fname = str(body.get("fileName") or "").strip()
+                if not fid or not fname:
+                    self._send_json({"error": "fileId 与 fileName 不能为空"}, 400)
+                    return
+                task_id = self.app.start_download_task(
+                    fid,
+                    fname,
+                    body.get("targetDir"),
+                    file_size=int(body.get("fileSize") or 0)
+                )
+                self._send_json({"taskId": task_id})
+                return
+
+            elif path == "/api/batch-download-task":
+                body = self._read_json_body()
+                res = self.app.start_batch_download_tasks(
+                    items=body.get("items") or [],
+                    target_dir=body.get("targetDir"),
+                    conflict_policy=body.get("conflictPolicy") or "overwrite"
+                )
+                self._send_json(res)
+                return
+
+            elif path == "/api/transfers/cancel":
+                body = self._read_json_body()
+                self.app.cancel_download_task(body.get("taskId", ""))
+                self._send_json({"success": True})
+                return
+
+            elif path == "/api/transfers/cancel-all":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
+                count = self.app.cancel_all_downloads()
+                self._send_json({"success": True, "cancelled": count})
+                return
+
+            elif path == "/api/transfers/retry":
+                body = self._read_json_body()
+                ok = self.app.retry_download_task(body.get("taskId", ""))
+                self._send_json({"success": ok})
+                return
+
+            elif path == "/api/transfers/delete":
+                body = self._read_json_body()
+                res = self.app.delete_download_task(
+                    body.get("taskId", ""),
+                    delete_file=bool(body.get("deleteFile", False))
+                )
+                self._send_json({"success": True, **res})
+                return
+
+            elif path == "/api/transfers/clear-completed":
+                body = self._read_json_body()
+                res = self.app.clear_completed_tasks(
+                    delete_file=bool(body.get("deleteFile", False))
+                )
+                self._send_json({"success": True, **res})
+                return
+
+            elif path == "/api/cloud-add/resolve":
+                content_type = self.headers.get("Content-Type", "")
+                if "multipart/form-data" in content_type:
+                    if content_length > 50 * 1024 * 1024:
+                        self.close_connection = True
+                        self._send_json({"error": "种子文件大小超出上限 (50MB)"}, 400)
+                        return
+                    raw_data = self.rfile.read(content_length)
+                    boundary = _extract_multipart_boundary(content_type)
+                    parts = raw_data.split(b"--" + boundary)
+                    torrent_bytes = None
+                    filename = "task.torrent"
+                    for p in parts:
+                        if b'name="torrent"' in p:
+                            header_end = p.find(b"\r\n\r\n")
+                            if header_end != -1:
+                                torrent_bytes = p[header_end + 4 : -2]
+                                if b'filename="' in p:
+                                    try:
+                                        fn_part = p.split(b'filename="')[1].split(b'"')[0]
+                                        filename = fn_part.decode("utf-8", errors="ignore")
+                                    except Exception:
+                                        pass
+                    if not torrent_bytes:
+                        self._send_json({"error": "未找到 .torrent 种子文件"}, 400)
+                        return
+                    try:
+                        resolved = self.app.client.resolve_torrent(torrent_bytes, filename=filename)
+                        bt_info = resolved.get("btResInfo", {})
+                        info_hash = bt_info.get("infoHash", "")
+                        magnet_url = f"magnet:?xt=urn:btih:{info_hash}" if info_hash else ""
                         subfiles = bt_info.get("subfiles", [])
                         exclude_indices = set(bt_info.get("excludeIndices", []))
+
                         files = []
                         for sf in subfiles:
                             idx = sf.get("fileIndex", 0)
@@ -11042,201 +11898,260 @@ class RequestHandler(BaseHTTPRequestHandler):
                                 "formattedSize": format_size(size),
                                 "selected": (idx not in exclude_indices) if subfiles else True
                             })
-                        title = bt_info.get("fileName") or bt_info.get("title") or "离线下载任务"
+
+                        title = bt_info.get("fileName") or bt_info.get("title") or filename
                         total_size = bt_info.get("fileSize", sum(f["fileSize"] for f in files))
+
                         self._send_json({
                             "success": True,
                             "type": "bt",
                             "title": title,
                             "totalSize": total_size,
                             "formattedTotalSize": format_size(total_size),
-                            "url": url,
+                            "url": magnet_url,
                             "hasSubfiles": bool(subfiles),
                             "files": files
                         })
-                    elif url_info:
-                        title = url_info.get("fileName") or url.split("/")[-1] or "直链下载"
-                        file_size = url_info.get("fileSize", 0)
-                        self._send_json({
-                            "success": True,
-                            "type": "url",
-                            "title": title,
-                            "totalSize": file_size,
-                            "formattedTotalSize": format_size(file_size),
-                            "url": url,
-                            "hasSubfiles": False,
-                            "files": [{
-                                "fileIndex": 0,
-                                "fileName": title,
-                                "fileSize": file_size,
-                                "formattedSize": format_size(file_size),
-                                "selected": True
-                            }]
-                        })
-                    else:
-                        self._send_json({
-                            "success": True,
-                            "type": "generic",
-                            "title": url.split("/")[-1] or "离线下载",
-                            "totalSize": 0,
-                            "formattedTotalSize": "未知大小",
-                            "url": url,
-                            "hasSubfiles": False,
-                            "files": []
-                        })
-                except Exception as e:
-                    self._send_json({"error": f"解析资源失败: {str(e)}"}, 500)
-
-        elif path == "/api/cloud-add/magnet":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            magnet = body.get("url")
-            parent_id = body.get("parentId", "")
-            file_indexes = body.get("fileIndexes")
-            new_name = body.get("newName")
-            try:
-                res = self.app.client.cloud_add_magnet(
-                    magnet,
-                    parent_id=parent_id,
-                    file_indexes=file_indexes,
-                    new_name=new_name
-                )
-                task_id = (res.get("data") or {}).get("taskId") if isinstance(res, dict) else None
-                if task_id:
-                    self.app.log("SUCCESS", "cloud", f"⚡ 提交磁力离线任务成功: {new_name or '磁力链接'}", f"任务ID: {task_id} | 链接: {(magnet or '')[:60]}...")
+                    except Exception as e:
+                        self._send_json({"error": f"解析种子失败: {str(e)}"}, 500)
                 else:
-                    err_detail = (res.get("msg") or str(res)) if isinstance(res, dict) else str(res)
-                    self.app.log("WARN", "cloud", f"⚠️ 提交磁力离线任务未返回有效任务ID: {new_name or '磁力链接'}", f"返回: {err_detail}")
-                self._send_json(res)
-            except Exception as e:
-                self.app.log("ERROR", "cloud", f"❌ 提交磁力离线任务失败: {new_name or '磁力链接'}", f"错误: {e}")
-                self._send_json({"error": str(e)}, 500)
+                    body = self._read_json_body()
+                    url = (body.get("url") or "").strip()
+                    if not url:
+                        self._send_json({"error": "URL 不能为空"}, 400)
+                        return
+                    try:
+                        resolved = self.app.client.resolve_res(url)
+                        bt_info = resolved.get("btResInfo")
+                        url_info = resolved.get("urlResInfo")
 
-        elif path == "/api/cloud-add/torrent":
-            content_type = self.headers.get("Content-Type", "")
-            raw_data = self.rfile.read(content_length)
-            boundary = content_type.split("boundary=")[1].encode("utf-8")
-            parts = raw_data.split(b"--" + boundary)
+                        if bt_info:
+                            subfiles = bt_info.get("subfiles", [])
+                            exclude_indices = set(bt_info.get("excludeIndices", []))
+                            files = []
+                            for sf in subfiles:
+                                idx = sf.get("fileIndex", 0)
+                                size = sf.get("fileSize", 0)
+                                files.append({
+                                    "fileIndex": idx,
+                                    "fileName": sf.get("fileName") or sf.get("path") or f"file_{idx}",
+                                    "fileSize": size,
+                                    "formattedSize": format_size(size),
+                                    "selected": (idx not in exclude_indices) if subfiles else True
+                                })
+                            title = bt_info.get("fileName") or bt_info.get("title") or "离线下载任务"
+                            total_size = bt_info.get("fileSize", sum(f["fileSize"] for f in files))
+                            self._send_json({
+                                "success": True,
+                                "type": "bt",
+                                "title": title,
+                                "totalSize": total_size,
+                                "formattedTotalSize": format_size(total_size),
+                                "url": url,
+                                "hasSubfiles": bool(subfiles),
+                                "files": files
+                            })
+                        elif url_info:
+                            title = url_info.get("fileName") or url.split("/")[-1] or "直链下载"
+                            file_size = url_info.get("fileSize", 0)
+                            self._send_json({
+                                "success": True,
+                                "type": "url",
+                                "title": title,
+                                "totalSize": file_size,
+                                "formattedTotalSize": format_size(file_size),
+                                "url": url,
+                                "hasSubfiles": False,
+                                "files": [{
+                                    "fileIndex": 0,
+                                    "fileName": title,
+                                    "fileSize": file_size,
+                                    "formattedSize": format_size(file_size),
+                                    "selected": True
+                                }]
+                            })
+                        else:
+                            self._send_json({
+                                "success": True,
+                                "type": "generic",
+                                "title": url.split("/")[-1] or "离线下载",
+                                "totalSize": 0,
+                                "formattedTotalSize": "未知大小",
+                                "url": url,
+                                "hasSubfiles": False,
+                                "files": []
+                            })
+                    except Exception as e:
+                        self._send_json({"error": f"解析资源失败: {str(e)}"}, 500)
+                return
 
-            torrent_bytes = None
-            filename = "task.torrent"
-            parent_id = ""
-            file_indexes = None
-            new_name = None
+            elif path == "/api/cloud-add/magnet":
+                body = self._read_json_body()
+                magnet = body.get("url")
+                parent_id = body.get("parentId", "")
+                file_indexes = body.get("fileIndexes")
+                new_name = body.get("newName")
+                try:
+                    res = self.app.client.cloud_add_magnet(
+                        magnet,
+                        parent_id=parent_id,
+                        file_indexes=file_indexes,
+                        new_name=new_name
+                    )
+                    task_id = (res.get("data") or {}).get("taskId") if isinstance(res, dict) else None
+                    if task_id:
+                        self.app._recent_offline_submit_ts = time.time()
+                        self.app.log("SUCCESS", "cloud", f"⚡ 提交磁力离线任务成功: {new_name or '磁力链接'}", f"任务ID: {task_id} | 链接: {(magnet or '')[:60]}...")
+                    else:
+                        err_detail = (res.get("msg") or str(res)) if isinstance(res, dict) else str(res)
+                        self.app.log("WARN", "cloud", f"⚠️ 提交磁力离线任务未返回有效任务ID: {new_name or '磁力链接'}", f"返回: {err_detail}")
+                    self._send_json(res)
+                except Exception as e:
+                    self.app.log("ERROR", "cloud", f"❌ 提交磁力离线任务失败: {new_name or '磁力链接'}", f"错误: {e}")
+                    self._send_json({"error": str(e)}, 500)
+                return
 
-            for p in parts:
-                if b'name="torrent"' in p:
-                    header_end = p.find(b"\r\n\r\n")
-                    if header_end != -1:
-                        torrent_bytes = p[header_end + 4 : -2]
-                        if b'filename="' in p:
+            elif path == "/api/cloud-add/torrent":
+                content_type = self.headers.get("Content-Type", "")
+                if content_length > 50 * 1024 * 1024:
+                    self.close_connection = True
+                    self._send_json({"error": "种子文件大小超出上限 (50MB)"}, 400)
+                    return
+                raw_data = self.rfile.read(content_length)
+                boundary = _extract_multipart_boundary(content_type)
+                parts = raw_data.split(b"--" + boundary)
+
+                torrent_bytes = None
+                filename = "task.torrent"
+                parent_id = ""
+                file_indexes = None
+                new_name = None
+
+                for p in parts:
+                    if b'name="torrent"' in p:
+                        header_end = p.find(b"\r\n\r\n")
+                        if header_end != -1:
+                            torrent_bytes = p[header_end + 4 : -2]
+                            if b'filename="' in p:
+                                try:
+                                    fn_part = p.split(b'filename="')[1].split(b'"')[0]
+                                    filename = fn_part.decode("utf-8", errors="ignore")
+                                except Exception:
+                                    pass
+                    elif b'name="parentId"' in p:
+                        header_end = p.find(b"\r\n\r\n")
+                        if header_end != -1:
+                            parent_id = p[header_end + 4 : -2].decode("utf-8")
+                    elif b'name="fileIndexes"' in p:
+                        header_end = p.find(b"\r\n\r\n")
+                        if header_end != -1:
                             try:
-                                fn_part = p.split(b'filename="')[1].split(b'"')[0]
-                                filename = fn_part.decode("utf-8", errors="ignore")
+                                file_indexes = json.loads(p[header_end + 4 : -2].decode("utf-8"))
                             except Exception:
                                 pass
-                elif b'name="parentId"' in p:
-                    header_end = p.find(b"\r\n\r\n")
-                    if header_end != -1:
-                        parent_id = p[header_end + 4 : -2].decode("utf-8")
-                elif b'name="fileIndexes"' in p:
-                    header_end = p.find(b"\r\n\r\n")
-                    if header_end != -1:
-                        try:
-                            file_indexes = json.loads(p[header_end + 4 : -2].decode("utf-8"))
-                        except Exception:
-                            pass
-                elif b'name="newName"' in p:
-                    header_end = p.find(b"\r\n\r\n")
-                    if header_end != -1:
-                        new_name = p[header_end + 4 : -2].decode("utf-8").strip()
+                    elif b'name="newName"' in p:
+                        header_end = p.find(b"\r\n\r\n")
+                        if header_end != -1:
+                            new_name = p[header_end + 4 : -2].decode("utf-8").strip()
 
-            if not torrent_bytes:
-                self._send_json({"error": "No torrent file found"}, 400)
+                if not torrent_bytes:
+                    self._send_json({"error": "No torrent file found"}, 400)
+                    return
+
+                try:
+                    res = self.app.client.cloud_add_torrent(
+                        torrent_bytes,
+                        filename=filename,
+                        parent_id=parent_id,
+                        file_indexes=file_indexes,
+                        new_name=new_name
+                    )
+                    self.app._recent_offline_submit_ts = time.time()
+                    self.app.log("SUCCESS", "cloud", f"⚡ 提交种子离线任务成功: {new_name or filename}")
+                    self._send_json(res)
+                except Exception as e:
+                    self.app.log("ERROR", "cloud", f"❌ 提交种子离线任务失败: {new_name or filename}", f"错误: {e}")
+                    self._send_json({"error": str(e)}, 500)
                 return
 
-            try:
-                res = self.app.client.cloud_add_torrent(
-                    torrent_bytes,
-                    filename=filename,
-                    parent_id=parent_id,
-                    file_indexes=file_indexes,
-                    new_name=new_name
-                )
-                self.app.log("SUCCESS", "cloud", f"⚡ 提交种子离线任务成功: {new_name or filename}")
-                self._send_json(res)
-            except Exception as e:
-                self.app.log("ERROR", "cloud", f"❌ 提交种子离线任务失败: {new_name or filename}", f"错误: {e}")
-                self._send_json({"error": str(e)}, 500)
-
-        elif path == "/api/cloud-add/delete":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            task_id = body.get("taskId")
-            delete_file = body.get("deleteFile", False)
-            try:
-                res = self.app.client.delete_cloud_task(task_id, delete_file=delete_file)
-                self.app.log("INFO", "cloud", f"🗑️ 移除云端离线任务 (ID: {task_id})" + (" (同步删除网盘文件)" if delete_file else ""))
-                self._send_json(res)
-            except Exception as e:
-                self.app.log("ERROR", "cloud", f"❌ 移除云端离线任务失败 (ID: {task_id})", f"错误: {e}")
-                self._send_json({"error": str(e)}, 500)
-
-        elif path == "/api/cloud-add/retry":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            task_id = body.get("taskId")
-            try:
-                res = self.app.client.retry_cloud_task(task_id)
-                self.app.log("INFO", "cloud", f"🔄 重试云端离线任务 (ID: {task_id})")
-                self._send_json(res)
-            except Exception as e:
-                self.app.log("ERROR", "cloud", f"❌ 重试云端离线任务失败 (ID: {task_id})", f"错误: {e}")
-                self._send_json({"error": str(e)}, 500)
-
-        elif path == "/api/cloud-add/pause":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            task_id = body.get("taskId")
-            try:
-                res = self.app.client.pause_cloud_task(task_id)
-                self.app.log("INFO", "cloud", f"⏸️ 暂停云端离线任务 (ID: {task_id})")
-                self._send_json(res)
-            except Exception as e:
-                self.app.log("ERROR", "cloud", f"❌ 暂停云端离线任务失败 (ID: {task_id})", f"错误: {e}")
-                self._send_json({"error": str(e)}, 500)
-
-        elif path == "/api/create-folder":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            name = (body.get("name") or body.get("dirName") or "").strip()
-            parent_id = (body.get("parentId") or "").strip()
-            if not name:
-                self._send_json({"code": 400, "msg": "文件夹名称不能为空", "error": "文件夹名称不能为空"}, 400)
+            elif path == "/api/cloud-add/delete":
+                body = self._read_json_body()
+                task_id = body.get("taskId")
+                delete_file = body.get("deleteFile", False)
+                try:
+                    res = self.app.client.delete_cloud_task(task_id, delete_file=delete_file)
+                    self.app.log("INFO", "cloud", f"🗑️ 移除云端离线任务 (ID: {task_id})" + (" (同步删除网盘文件)" if delete_file else ""))
+                    self._send_json(res)
+                except Exception as e:
+                    self.app.log("ERROR", "cloud", f"❌ 移除云端离线任务失败 (ID: {task_id})", f"错误: {e}")
+                    self._send_json({"error": str(e)}, 500)
                 return
-            try:
-                res = self.app.client.create_folder(name, parent_id)
-                code = res.get("code")
-                msg = res.get("msg") or "success"
-                if code == 0 or msg == "success":
-                    self.app.log("SUCCESS", "system", f"📁 创建网盘新文件夹成功: {name}")
-                else:
-                    self.app.log("WARN", "system", f"⚠️ 创建网盘新文件夹未成功: {name} ({msg})")
-                self._send_json(res)
-            except Exception as e:
-                self.app.log("ERROR", "system", f"❌ 创建网盘新文件夹异常: {name}", f"错误: {e}")
-                self._send_json({"code": 500, "error": str(e), "msg": str(e)}, 500)
 
-        elif path == "/api/delete-file":
-            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
-            try:
-                res = self.app.client.delete_file(body["fileId"])
-                if res.get("code") != 0 and res.get("code") is not None:
-                    self._send_json({"error": res.get("msg") or f"删除失败 (错误码: {res.get('code')})"}, 400)
-                else:
-                    self.app.log("INFO", "system", f"🗑️ 网盘文件移入回收站 (ID: {body.get('fileId', '')})")
-                    self._send_json({"status": "success", "msg": "删除成功", **res})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+            elif path == "/api/cloud-add/retry":
+                body = self._read_json_body()
+                task_id = body.get("taskId")
+                try:
+                    res = self.app.client.retry_cloud_task(task_id)
+                    self.app._recent_offline_submit_ts = time.time()
+                    self.app.log("INFO", "cloud", f"🔄 重试云端离线任务 (ID: {task_id})")
+                    self._send_json(res)
+                except Exception as e:
+                    self.app.log("ERROR", "cloud", f"❌ 重试云端离线任务失败 (ID: {task_id})", f"错误: {e}")
+                    self._send_json({"error": str(e)}, 500)
+                return
 
-        elif path == "/api/trash/restore":
-            try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            elif path == "/api/cloud-add/pause":
+                body = self._read_json_body()
+                task_id = body.get("taskId")
+                try:
+                    res = self.app.client.pause_cloud_task(task_id)
+                    self.app.log("INFO", "cloud", f"⏸️ 暂停云端离线任务 (ID: {task_id})")
+                    self._send_json(res)
+                except Exception as e:
+                    self.app.log("ERROR", "cloud", f"❌ 暂停云端离线任务失败 (ID: {task_id})", f"错误: {e}")
+                    self._send_json({"error": str(e)}, 500)
+                return
+
+            elif path == "/api/create-folder":
+                body = self._read_json_body()
+                name = (body.get("name") or body.get("dirName") or "").strip()
+                parent_id = (body.get("parentId") or "").strip()
+                if not name:
+                    self._send_json({"code": 400, "msg": "文件夹名称不能为空", "error": "文件夹名称不能为空"}, 400)
+                    return
+                try:
+                    res = self.app.client.create_folder(name, parent_id)
+                    code = res.get("code")
+                    msg = res.get("msg") or "success"
+                    if code == 0 or msg == "success":
+                        self.app.log("SUCCESS", "system", f"📁 创建网盘新文件夹成功: {name}")
+                    else:
+                        self.app.log("WARN", "system", f"⚠️ 创建网盘新文件夹未成功: {name} ({msg})")
+                    self._send_json(res)
+                except Exception as e:
+                    self.app.log("ERROR", "system", f"❌ 创建网盘新文件夹异常: {name}", f"错误: {e}")
+                    self._send_json({"code": 500, "error": str(e), "msg": str(e)}, 500)
+                return
+
+            elif path == "/api/delete-file":
+                body = self._read_json_body()
+                file_id = body.get("fileId")
+                if not file_id:
+                    self._send_json({"error": "请提供 fileId"}, 400)
+                    return
+                try:
+                    res = self.app.client.delete_file(file_id)
+                    if res.get("code") != 0 and res.get("code") is not None:
+                        self._send_json({"error": res.get("msg") or f"删除失败 (错误码: {res.get('code')})"}, 400)
+                    else:
+                        self.app.log("INFO", "system", f"🗑️ 网盘文件移入回收站 (ID: {file_id})")
+                        self._send_json({"status": "success", "msg": "删除成功", **res})
+                except Exception as e:
+                    self._send_json({"error": str(e)}, 500)
+                return
+
+            elif path == "/api/trash/restore":
+                body = self._read_json_body()
                 file_ids = body.get("fileIds", [])
                 if not file_ids:
                     self._send_json({"error": "请提供要还原的文件 ID (fileIds)"}, 400)
@@ -11244,12 +12159,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 res = self.app.client.restore_trash_files(file_ids)
                 self.app.log("SUCCESS", "system", f"♻️ 从回收站还原了 {len(file_ids)} 个文件/文件夹")
                 self._send_json({"status": "success", "result": res})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+                return
 
-        elif path == "/api/trash/delete":
-            try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            elif path == "/api/trash/delete":
+                body = self._read_json_body()
                 file_ids = body.get("fileIds", [])
                 if not file_ids:
                     self._send_json({"error": "请提供要彻底删除的文件 ID (fileIds)"}, 400)
@@ -11257,20 +12170,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                 res = self.app.client.delete_trash_files(file_ids)
                 self.app.log("INFO", "system", f"🗑️ 从回收站彻底永久删除了 {len(file_ids)} 个文件/文件夹")
                 self._send_json({"status": "success", "result": res})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+                return
 
-        elif path == "/api/trash/clear":
-            try:
+            elif path == "/api/trash/clear":
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
                 res = self.app.client.clear_recycle_bin()
-                self.app.log("WARN", "system", f"🧹 一键清空了云端回收站")
+                self.app.log("WARN", "system", "🧹 一键清空了云端回收站")
                 self._send_json({"status": "success", "result": res})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+                return
 
-        elif path == "/api/upload/folder":
-            try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            elif path == "/api/upload/folder":
+                body = self._read_json_body()
                 nas_path = body.get("nasPath", "").strip()
                 parent_id = body.get("parentId", "").strip()
                 if not nas_path:
@@ -11284,13 +12195,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     return
                 upload_id = self.app.start_nas_folder_upload(nas_path, target_parent_id=parent_id)
                 self._send_json({"status": "started", "uploadId": upload_id})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-            return
+                return
 
-        elif path == "/api/upload/folder/init-browser":
-            try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            elif path == "/api/upload/folder/init-browser":
+                body = self._read_json_body(max_bytes=32 * 1024 * 1024)
                 folder_name = body.get("folderName", "").strip()
                 parent_id = body.get("parentId", "").strip()
                 total_files = int(body.get("totalFiles", 0))
@@ -11299,108 +12207,132 @@ class RequestHandler(BaseHTTPRequestHandler):
                 files_meta = body.get("files", [])
                 res = self.app.init_browser_folder_upload(folder_name, parent_id, total_files, total_bytes, directories, files_meta)
                 self._send_json(res)
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-            return
-
-        elif path == "/api/upload/folder/browser-file":
-            content_type = self.headers.get("Content-Type", "")
-            if "multipart/form-data" not in content_type:
-                self._send_json({"error": "Expected multipart/form-data"}, 400)
                 return
 
-            try:
-                boundary_str = content_type.split("boundary=")[1].strip()
-                boundary_bytes = boundary_str.encode("utf-8")
-            except Exception:
-                self._send_json({"error": "Invalid multipart boundary"}, 400)
-                return
+            elif path == "/api/upload/folder/browser-file":
+                content_type = self.headers.get("Content-Type", "")
+                if "multipart/form-data" not in content_type:
+                    self._send_json({"error": "Expected multipart/form-data"}, 400)
+                    return
 
-            dest_dir = self.app.download_dir or "/vol1/1000"
-            if not os.path.exists(dest_dir):
+                try:
+                    boundary_bytes = _extract_multipart_boundary(content_type)
+                except Exception:
+                    self._send_json({"error": "Invalid multipart boundary"}, 400)
+                    return
+
+                dest_dir = self.app.download_dir or "/vol1/1000"
+                if not os.path.exists(dest_dir):
+                    try:
+                        os.makedirs(dest_dir, exist_ok=True)
+                    except Exception:
+                        dest_dir = "/tmp"
+
+                temp_path = os.path.join(dest_dir, f".upload_tmp_{int(time.time())}_{uuid.uuid4().hex[:6]}")
+                task = None
+                filename = ""
+                rel_path = ""
                 try:
                     os.makedirs(dest_dir, exist_ok=True)
-                except Exception:
-                    dest_dir = "/tmp"
+                    with open(temp_path, "wb") as f_out:
+                        reader = MultipartStreamReader(self.rfile, content_length, boundary_bytes)
+                        fields, filename, has_file = reader.parse(f_out)
 
-            temp_path = os.path.join(dest_dir, f".upload_tmp_{int(time.time())}_{uuid.uuid4().hex[:6]}")
-            task = None
-            filename = ""
-            rel_path = ""
-            try:
-                os.makedirs(dest_dir, exist_ok=True)
-                with open(temp_path, "wb") as f_out:
-                    reader = MultipartStreamReader(self.rfile, content_length, boundary_bytes)
-                    fields, filename = reader.parse(f_out)
+                    if not has_file:
+                        if os.path.exists(temp_path):
+                            try:
+                                os.remove(temp_path)
+                            except Exception:
+                                pass
+                        self._send_json({"error": "未找到有效文件字段"}, 400)
+                        return
 
-                upload_id = fields.get("uploadId", "").strip()
-                rel_path = fields.get("relPath", "").strip()
-                parent_id = fields.get("parentId", "").strip()
+                    upload_id = fields.get("uploadId", "").strip()
+                    rel_path = fields.get("relPath", "").strip()
+                    parent_id = fields.get("parentId", "").strip()
 
-                with self.app.folder_upload_lock:
-                    task = self.app.folder_upload_tasks.get(upload_id)
-
-                if not task:
-                    if os.path.exists(temp_path):
-                        try: os.remove(temp_path)
-                        except Exception: pass
-                    self._send_json({"error": "Upload task expired or not found"}, 404)
-                    return
-
-                if task.get("_cancel_event") and task["_cancel_event"].is_set():
-                    if os.path.exists(temp_path):
-                        try: os.remove(temp_path)
-                        except Exception: pass
-                    self._send_json({"error": "Upload task cancelled"}, 400)
-                    return
-
-                file_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
-
-                # Upload to Guangyapan
-                def _file_prog(pinfo):
                     with self.app.folder_upload_lock:
-                        task["currentFile"] = rel_path or filename
-                        task["currentFilePercent"] = pinfo.get("percent", 0)
+                        task = self.app.folder_upload_tasks.get(upload_id)
 
-                self.app.client.upload_file(temp_path, parent_id=parent_id, custom_name=filename, progress_callback=_file_prog)
+                    if not task:
+                        if os.path.exists(temp_path):
+                            try:
+                                os.remove(temp_path)
+                            except Exception:
+                                pass
+                        self._send_json({"error": "Upload task expired or not found"}, 404)
+                        return
 
-                # Immediately delete temporary staging file!
-                if os.path.exists(temp_path):
-                    try: os.remove(temp_path)
-                    except Exception: pass
+                    cancel_ev = task.get("_cancel_event")
+                    if cancel_ev and cancel_ev.is_set():
+                        if os.path.exists(temp_path):
+                            try:
+                                os.remove(temp_path)
+                            except Exception:
+                                pass
+                        self._send_json({"error": "Upload task cancelled", "cancelled": True}, 400)
+                        return
 
-                # Update task statistics
-                with self.app.folder_upload_lock:
-                    task["finishedFiles"] += 1
-                    task["finishedBytes"] += file_size
-                    now = time.time()
-                    dt = now - task["_last_speed_check"][0]
-                    if dt >= 1.0:
-                        db = task["finishedBytes"] - task["_last_speed_check"][1]
-                        spd = max(0.0, db / dt)
-                        task["speed"] = format_speed(spd)
-                        task["speedBytes"] = spd
-                        task["_last_speed_check"] = [now, task["finishedBytes"]]
+                    file_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
 
-                    if task["totalBytes"] > 0:
-                        task["overallPercent"] = min(100, int((task["finishedBytes"] / task["totalBytes"]) * 100))
-                    task["stageText"] = f"正在传输: {task['finishedFiles']}/{task['totalFiles']} (已完成: {format_size(task['finishedBytes'])}/{format_size(task['totalBytes'])})"
+                    def _file_prog(pinfo):
+                        with self.app.folder_upload_lock:
+                            task["currentFile"] = rel_path or filename
+                            task["currentFilePercent"] = pinfo.get("percent", 0)
 
-                self._send_json({"ok": True, "fileName": filename, "relPath": rel_path})
-            except Exception as e:
-                if os.path.exists(temp_path):
-                    try: os.remove(temp_path)
-                    except Exception: pass
-                if task:
+                    self.app.client.upload_file(
+                        temp_path,
+                        parent_id=parent_id,
+                        custom_name=filename,
+                        progress_callback=_file_prog,
+                        cancel_event=cancel_ev
+                    )
+
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except Exception:
+                            pass
+
                     with self.app.folder_upload_lock:
-                        task["failedFiles"] += 1
-                        task["errors"].append({"file": rel_path or filename, "error": str(e)})
-                self._send_json({"ok": False, "error": str(e)}, 500)
-            return
+                        task["finishedFiles"] += 1
+                        task["finishedBytes"] += file_size
+                        now = time.time()
+                        dt = now - task["_last_speed_check"][0]
+                        if dt >= 1.0:
+                            db = task["finishedBytes"] - task["_last_speed_check"][1]
+                            spd = max(0.0, db / dt)
+                            task["speed"] = format_speed(spd)
+                            task["speedBytes"] = spd
+                            task["_last_speed_check"] = [now, task["finishedBytes"]]
 
-        elif path == "/api/upload/folder/finish-browser":
-            try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                        if task["totalBytes"] > 0:
+                            task["overallPercent"] = min(100, int((task["finishedBytes"] / task["totalBytes"]) * 100))
+                        task["stageText"] = f"正在传输: {task['finishedFiles']}/{task['totalFiles']} (已完成: {format_size(task['finishedBytes'])}/{format_size(task['totalBytes'])})"
+
+                    self._send_json({"ok": True, "fileName": filename, "relPath": rel_path})
+                except InterruptedError:
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except Exception:
+                            pass
+                    self._send_json({"ok": False, "cancelled": True, "error": "Upload task cancelled"}, 400)
+                except Exception as e:
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except Exception:
+                            pass
+                    if task and not (task.get("_cancel_event") and task["_cancel_event"].is_set()):
+                        with self.app.folder_upload_lock:
+                            task["failedFiles"] += 1
+                            task["errors"].append({"file": rel_path or filename, "error": str(e)})
+                    self._send_json({"ok": False, "error": str(e)}, 500)
+                return
+
+            elif path == "/api/upload/folder/finish-browser":
+                body = self._read_json_body()
                 upload_id = body.get("uploadId", "").strip()
                 with self.app.folder_upload_lock:
                     if upload_id in self.app.folder_upload_tasks:
@@ -11421,33 +12353,26 @@ class RequestHandler(BaseHTTPRequestHandler):
                         self._send_json({"ok": True, "status": t["status"]})
                         return
                 self._send_json({"error": "Task not found"}, 404)
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-            return
+                return
 
-        elif path in ("/api/upload/cancel", "/api/transfers/upload-cancel"):
-            try:
-                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            elif path in ("/api/upload/cancel", "/api/transfers/upload-cancel"):
+                body = self._read_json_body()
                 upload_id = body.get("uploadId", "").strip()
                 ok = self.app.cancel_upload_task(upload_id)
                 self._send_json({"ok": ok})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-            return
+                return
 
-        elif path in ("/api/upload/clear-completed", "/api/transfers/upload-clear"):
-            try:
+            elif path in ("/api/upload/clear-completed", "/api/transfers/upload-clear"):
+                if content_length > 0 and content_length <= 65536:
+                    self.rfile.read(content_length)
                 cleared = self.app.clear_completed_upload_tasks()
                 self._send_json({"cleared": cleared})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
-            return
+                return
 
-        elif path == "/api/upload":
-            content_type = self.headers.get("Content-Type", "")
-            if "application/json" in content_type:
-                try:
-                    body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            elif path == "/api/upload":
+                content_type = self.headers.get("Content-Type", "")
+                if "application/json" in content_type:
+                    body = self._read_json_body()
                     nas_path = body.get("nasPath", "").strip()
                     nas_paths = body.get("nasPaths", [])
                     parent_id = body.get("parentId", "").strip()
@@ -11496,67 +12421,88 @@ class RequestHandler(BaseHTTPRequestHandler):
                     if errors:
                         resp["warnings"] = errors
                     self._send_json(resp)
-                except Exception as e:
-                    self._send_json({"error": str(e)}, 500)
-                return
-
-            if "multipart/form-data" in content_type:
-                try:
-                    boundary_str = content_type.split("boundary=")[1].strip()
-                    boundary_bytes = boundary_str.encode("utf-8")
-                except Exception:
-                    self._send_json({"error": "Invalid multipart boundary"}, 400)
                     return
 
-                dest_dir = self.app.download_dir or "/vol1/1000"
-                if not os.path.exists(dest_dir):
+                if "multipart/form-data" in content_type:
                     try:
-                        os.makedirs(dest_dir, exist_ok=True)
+                        boundary_bytes = _extract_multipart_boundary(content_type)
                     except Exception:
-                        dest_dir = "/tmp"
-                temp_path = os.path.join(dest_dir, f".upload_tmp_{int(time.time())}_{uuid.uuid4().hex[:6]}")
-                try:
-                    os.makedirs(dest_dir, exist_ok=True)
-                    with open(temp_path, "wb") as f_out:
-                        reader = MultipartStreamReader(self.rfile, content_length, boundary_bytes)
-                        fields, filename = reader.parse(f_out)
-
-                    parent_id = fields.get("parentId", "").strip()
-                    if not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
-                        if os.path.exists(temp_path):
-                            try: os.remove(temp_path)
-                            except Exception: pass
-                        self._send_json({"error": "未接收到有效文件数据或传输为空"}, 400)
+                        self._send_json({"error": "Invalid multipart boundary"}, 400)
                         return
 
-                    file_size = os.path.getsize(temp_path)
-                    self.app.log("INFO", "system", f"📥 接收本机文件流完成: {filename} (暂存至 NAS: {dest_dir}, 大小: {format_size(file_size)})")
-                    upload_id = self.app.start_upload_task(temp_path, parent_id=parent_id, custom_name=filename, is_temp=True)
-                    self._send_json({"status": "started", "uploadId": upload_id, "fileName": filename})
-                except Exception as e:
-                    if os.path.exists(temp_path):
-                        try: os.remove(temp_path)
-                        except Exception: pass
-                    self.app.log("ERROR", "system", f"❌ 接收上传文件流失败", f"错误: {e}")
-                    self._send_json({"error": str(e)}, 500)
+                    dest_dir = self.app.download_dir or "/vol1/1000"
+                    if not os.path.exists(dest_dir):
+                        try:
+                            os.makedirs(dest_dir, exist_ok=True)
+                        except Exception:
+                            dest_dir = "/tmp"
+                    temp_path = os.path.join(dest_dir, f".upload_tmp_{int(time.time())}_{uuid.uuid4().hex[:6]}")
+                    try:
+                        os.makedirs(dest_dir, exist_ok=True)
+                        with open(temp_path, "wb") as f_out:
+                            reader = MultipartStreamReader(self.rfile, content_length, boundary_bytes)
+                            fields, filename, has_file = reader.parse(f_out)
+
+                        parent_id = fields.get("parentId", "").strip()
+                        if not has_file or not os.path.exists(temp_path):
+                            if os.path.exists(temp_path):
+                                try:
+                                    os.remove(temp_path)
+                                except Exception:
+                                    pass
+                            self._send_json({"error": "未接收到有效文件数据"}, 400)
+                            return
+
+                        file_size = os.path.getsize(temp_path)
+                        self.app.log("INFO", "system", f"📥 接收本机文件流完成: {filename} (暂存至 NAS: {dest_dir}, 大小: {format_size(file_size)})")
+                        upload_id = self.app.start_upload_task(temp_path, parent_id=parent_id, custom_name=filename, is_temp=True)
+                        self._send_json({"status": "started", "uploadId": upload_id, "fileName": filename})
+                    except Exception as e:
+                        if os.path.exists(temp_path):
+                            try:
+                                os.remove(temp_path)
+                            except Exception:
+                                pass
+                        self.app.log("ERROR", "system", "❌ 接收上传文件流失败", f"错误: {e}")
+                        self._send_json({"error": str(e)}, 500)
+                    return
+
+                self._send_json({"error": "Unsupported Content-Type"}, 400)
                 return
 
-            self._send_json({"error": "Unsupported Content-Type"}, 400)
-        else:
-            self.send_response(404)
-            self.end_headers()
+            else:
+                self._send_json({"error": "Not Found"}, 404)
+                return
+        except (ValueError, json.JSONDecodeError) as bad_req:
+            self._send_json({"error": f"请求格式无效: {bad_req}"}, 400)
+        except Exception as unhandled:
+            self._send_json({"error": str(unhandled)}, 500)
+
+
+def stop_server():
+    global _ACTIVE_HTTP_SERVER
+    srv = _ACTIVE_HTTP_SERVER
+    if srv is not None:
+        _ACTIVE_HTTP_SERVER = None
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
 
 def run_server(port=8998, config_path=None):
+    global _ACTIVE_HTTP_SERVER
     from .client import resolve_config_path
     if not config_path or config_path == "config.json":
         config_path = resolve_config_path(config_path)
     app = GuangyapanApp(config_path)
     RequestHandler.app = app
-    server = ThreadingHTTPServer(("0.0.0.0", port), RequestHandler)
+    server = GracefulThreadingHTTPServer(("0.0.0.0", port), RequestHandler)
+    _ACTIVE_HTTP_SERVER = server
     print("=====================================================")
-    print(f"🦆 光鸭网盘 fnOS 原生客户端已启动!")
+    print(f"🦆 光鸭网盘 fnOS 原生客户端 v{APP_VERSION} 已启动!")
     print(f"⚙️ 持久化配置路径: {app.client.config_path}")
     print(f"🌐 Web UI 访问地址: http://0.0.0.0:{port}")
     print(f"📁 默认下载保存路径: {app.download_dir}")
     print("=====================================================")
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
